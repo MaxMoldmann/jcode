@@ -20,9 +20,21 @@ prepare() {
   chmod +x "$package_dir/bin/$installed_binary"
 }
 
+# The CLI has no `api-bridge` subcommand on Windows, so the SDK's launch() runs
+# this standalone bridge beside jcode.exe. A win32 package without it fails every
+# launch, so a missing archive stops the script rather than publishing one.
+prepare_bridge() {
+  local package="$1" archive="$2" archived_binary="$3"
+  local bin_dir="$repo_root/sdk/npm/$package/bin"
+  tar -xzf "$assets/$archive" -C "$bin_dir"
+  mv "$bin_dir/$archived_binary" "$bin_dir/jcode-harness-api-bridge.exe"
+}
+
 prepare linux-x64 jcode-linux-x86_64.tar.gz jcode-linux-x86_64 jcode
 prepare linux-arm64 jcode-linux-aarch64.tar.gz jcode-linux-aarch64 jcode
 prepare darwin-x64 jcode-macos-x86_64.tar.gz jcode-macos-x86_64 jcode
 prepare darwin-arm64 jcode-macos-aarch64.tar.gz jcode-macos-aarch64 jcode
 prepare win32-x64 jcode-windows-x86_64.tar.gz jcode-windows-x86_64.exe jcode.exe
 prepare win32-arm64 jcode-windows-aarch64.tar.gz jcode-windows-aarch64.exe jcode.exe
+prepare_bridge win32-x64 jcode-harness-api-bridge-windows-x86_64.tar.gz jcode-harness-api-bridge-windows-x86_64.exe
+prepare_bridge win32-arm64 jcode-harness-api-bridge-windows-aarch64.tar.gz jcode-harness-api-bridge-windows-aarch64.exe

@@ -34,8 +34,13 @@ select a specific executable.
 
 macOS and Linux are exercised end to end in CI. Windows builds and is wired up
 (the bridge listens on a named pipe rather than a Unix socket, and the SDK
-resolves the same pipe name), but it has no live end-to-end coverage yet, so
-treat it as untested rather than unsupported and please report what breaks.
+resolves the same pipe name). The Windows CLI has no `api-bridge` subcommand,
+so `launch()` there starts `jcode.exe serve` and then the standalone
+`jcode-harness-api-bridge.exe` shipped next to it in the runtime package; a
+package without that file fails with a `bridge_not_found` error. Windows has an
+end-to-end launch test that CI does not run (set `JCODE_SDK_WINDOWS_RUNTIME_DIR`
+to a folder holding both executables), so treat it as lightly tested and please
+report what breaks.
 
 `launch()` needs nothing else: it starts its own daemon and bridge. `connect()`
 needs a bridge already running, which the user starts once and leaves running.

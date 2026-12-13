@@ -69,7 +69,16 @@ CI: a Rust test fails if a variant or field is missing from
 
 ## Platform support
 
-macOS and Linux are exercised end to end. Windows compiles and is wired up (the
+macOS and Linux are exercised end to end. On Windows, `launch()` starts `serve`
+and the standalone bridge from the win32 package's `bin` (the release workflow
+builds the bridge beside `jcode.exe`, and `prepare_sdk_runtime_packages.sh`
+refuses to prepare a win32 package without it). Windows compiles and is wired up (the
 bridge uses a named pipe, and the SDK derives the same pipe name, pinned by
 tests on both sides) but has no live coverage yet. Do not describe it as
 supported until something actually runs there.
+
+Traps when touching `launch.ts` on Windows: a named pipe is not a file, so wait by
+dialing `transportEndpoint()`, never `fs.existsSync`; `process.kill(-pid)` does
+not work there, use `taskkill /T /F`; and the symlink-based tests in
+`launch.test.ts` fail on a Windows account without symlink privilege, which is
+not a regression. Design notes: `docs/SDK_WINDOWS_LAUNCH.md`.

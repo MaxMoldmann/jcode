@@ -502,10 +502,14 @@ jobs:
             target: x86_64-pc-windows-msvc
             artifact: jcode-windows-x86_64
             unsigned_artifact: windows-unsigned-x86_64
+            bridge_artifact: jcode-harness-api-bridge-windows-x86_64
+            unsigned_bridge_artifact: windows-unsigned-bridge-x86_64
           - os: windows-11-arm
             target: aarch64-pc-windows-msvc
             artifact: jcode-windows-aarch64
             unsigned_artifact: windows-unsigned-aarch64
+            bridge_artifact: jcode-harness-api-bridge-windows-aarch64
+            unsigned_bridge_artifact: windows-unsigned-bridge-aarch64
             cargo_args: "--no-default-features --features pdf"
 
     steps:
@@ -597,6 +601,15 @@ jobs:
             -ArtifactExePath "target/${{ matrix.target }}/release/jcode.exe" `
             -Version "${{ env.RELEASE_TAG }}"
 
+      # The CLI has no `api-bridge` subcommand on Windows, so SDK launch() runs
+      # this standalone bridge beside jcode.exe. It ships in the SDK's win32
+      # packages and is built and signed with the CLI it is paired with.
+      - name: Build standalone harness API bridge
+        shell: pwsh
+        run: |
+          & cargo build --locked --release --target ${{ matrix.target }} -p jcode-harness-api-server --bin jcode-harness-api-bridge
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Stage unsigned binary for signing
         shell: pwsh
         run: |
@@ -608,6 +621,18 @@ jobs:
         with:
           name: ${{ matrix.unsigned_artifact }}
           path: dist/${{ matrix.artifact }}.exe
+
+      - name: Stage unsigned bridge for signing
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/jcode-harness-api-bridge.exe" "dist/${{ matrix.bridge_artifact }}.exe"
+
+      - name: Upload unsigned bridge for signing
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.unsigned_bridge_artifact }}
+          path: dist/${{ matrix.bridge_artifact }}.exe
 
       # These debug-harness tests provide extra signal, but they must not block
       # publishing a release binary that already built, launched, and passed the
@@ -716,6 +741,8 @@ jobs:
           files: |
             ${{ github.workspace }}\artifacts\windows-unsigned-x86_64\jcode-windows-x86_64.exe
             ${{ github.workspace }}\artifacts\windows-unsigned-aarch64\jcode-windows-aarch64.exe
+            ${{ github.workspace }}\artifacts\windows-unsigned-bridge-x86_64\jcode-harness-api-bridge-windows-x86_64.exe
+            ${{ github.workspace }}\artifacts\windows-unsigned-bridge-aarch64\jcode-harness-api-bridge-windows-aarch64.exe
           file-digest: SHA256
           timestamp-rfc3161: http://timestamp.acs.microsoft.com
           timestamp-digest: SHA256
@@ -726,7 +753,9 @@ jobs:
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           $assets = @(
             @{ Name = 'jcode-windows-x86_64'; Path = 'artifacts/windows-unsigned-x86_64/jcode-windows-x86_64.exe' },
-            @{ Name = 'jcode-windows-aarch64'; Path = 'artifacts/windows-unsigned-aarch64/jcode-windows-aarch64.exe' }
+            @{ Name = 'jcode-windows-aarch64'; Path = 'artifacts/windows-unsigned-aarch64/jcode-windows-aarch64.exe' },
+            @{ Name = 'jcode-harness-api-bridge-windows-x86_64'; Path = 'artifacts/windows-unsigned-bridge-x86_64/jcode-harness-api-bridge-windows-x86_64.exe' },
+            @{ Name = 'jcode-harness-api-bridge-windows-aarch64'; Path = 'artifacts/windows-unsigned-bridge-aarch64/jcode-harness-api-bridge-windows-aarch64.exe' }
           )
 
           foreach ($asset in $assets) {
@@ -751,6 +780,8 @@ jobs:
           path: |
             dist/jcode-windows-x86_64.exe
             dist/jcode-windows-x86_64.tar.gz
+            dist/jcode-harness-api-bridge-windows-x86_64.exe
+            dist/jcode-harness-api-bridge-windows-x86_64.tar.gz
 
       - name: Upload final Windows ARM64 artifacts
         uses: actions/upload-artifact@v4
@@ -759,6 +790,8 @@ jobs:
           path: |
             dist/jcode-windows-aarch64.exe
             dist/jcode-windows-aarch64.tar.gz
+            dist/jcode-harness-api-bridge-windows-aarch64.exe
+            dist/jcode-harness-api-bridge-windows-aarch64.tar.gz
 
       - name: Publish Windows assets to release
         if: env.DRY_RUN != 'true'
@@ -767,7 +800,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          gh release upload "${env:RELEASE_TAG}" dist/jcode-windows-x86_64.exe dist/jcode-windows-x86_64.tar.gz dist/jcode-windows-aarch64.exe dist/jcode-windows-aarch64.tar.gz --clobber
+          gh release upload "${env:RELEASE_TAG}" dist/jcode-windows-x86_64.exe dist/jcode-windows-x86_64.tar.gz dist/jcode-windows-aarch64.exe dist/jcode-windows-aarch64.tar.gz dist/jcode-harness-api-bridge-windows-x86_64.exe dist/jcode-harness-api-bridge-windows-x86_64.tar.gz dist/jcode-harness-api-bridge-windows-aarch64.exe dist/jcode-harness-api-bridge-windows-aarch64.tar.gz --clobber
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & bash scripts/release_refresh_checksums.sh "${env:RELEASE_TAG}"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

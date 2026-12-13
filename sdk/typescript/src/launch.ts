@@ -12,12 +12,14 @@
  * `close()`.
  */
 
-import { spawn, type ChildProcess } from "node:child_process";
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { HarnessError } from "./errors.js";
 import { bundledJcodeBinary, platformBinaryPackage } from "./binary.js";
+import { transportEndpoint } from "./sockets.js";
 
 /**
  * Files inherited from the user's jcode home when logins are inherited.
@@ -207,6 +209,12 @@ export interface LaunchedInstance {
   jcodeHome: string;
   /** The bridge process. */
   process: ChildProcess;
+  /**
+   * The daemon process, when this SDK started it itself. Set on Windows, where
+   * the CLI has no `api-bridge` subcommand to start it; elsewhere the bridge
+   * spawns the daemon and this is undefined.
+   */
+  daemonProcess?: ChildProcess;
   /** Stop the instance and clean up anything it created. */
   shutdown(): Promise<void>;
 }
@@ -443,6 +451,24 @@ async function stopInstanceDaemon(
   }
 }
 
+/** SIGKILL a daemon and its helpers from an "exit" handler, which cannot await. */
+function killDaemonNowSync(pid: number): void {
+  if (process.platform === "win32") {
+    killWindowsProcessTreeSync(pid);
+    return;
+  }
+  try {
+    // Negative pid: the daemon leads a group, so its helpers go with it.
+    process.kill(-pid, "SIGKILL");
+  } catch {
+    try {
+      process.kill(pid, "SIGKILL");
+    } catch {
+      // Already gone.
+    }
+  }
+}
+
 /** True while `pid` is still a live process. */
 function processExists(pid: number): boolean {
   try {
@@ -514,13 +540,203 @@ function removeInstanceHome(home: string): void {
   }
 }
 
+const BRIDGE_BASENAME = "jcode-harness-api-bridge";
+
+/**
+ * Whether the `jcode` CLI on this platform has the `api-bridge` subcommand.
+ *
+ * It is compiled for Unix only, so on Windows `jcode api-bridge` exits on an
+ * unknown subcommand and no API socket ever appears. Mirrors
+ * `CLI_SERVES_API_BRIDGE` in crates/jcode-sdk/src/launch.rs.
+ */
+function cliServesApiBridge(platform: NodeJS.Platform): boolean {
+  return platform !== "win32";
+}
+
+function bridgeFileName(platform: NodeJS.Platform): string {
+  return platform === "win32" ? `${BRIDGE_BASENAME}.exe` : BRIDGE_BASENAME;
+}
+
+/** The file `binary` names, looking a bare command up on PATH as a shell would. */
+function resolveBinaryPath(
+  binary: string,
+  platform: NodeJS.Platform,
+  pathEnv: string | undefined,
+): string | undefined {
+  if (/[\\/]/u.test(binary)) return fs.existsSync(binary) ? binary : undefined;
+  const exe = platform === "win32" && !/\.exe$/iu.test(binary) ? `${binary}.exe` : binary;
+  for (const entry of (pathEnv ?? "").split(path.delimiter).filter(Boolean)) {
+    const candidate = path.join(entry, exe);
+    if (fs.existsSync(candidate)) return candidate;
+  }
+  return undefined;
+}
+
+/** The standalone bridge shipped beside `binary`, or undefined when absent. */
+export function findStandaloneBridge(
+  binary: string,
+  platform: NodeJS.Platform = process.platform,
+  pathEnv: string | undefined = process.env.PATH ?? process.env.Path,
+): string | undefined {
+  const resolved = resolveBinaryPath(binary, platform, pathEnv);
+  if (resolved === undefined) return undefined;
+  const candidate = path.join(path.dirname(resolved), bridgeFileName(platform));
+  return fs.existsSync(candidate) ? candidate : undefined;
+}
+
+function missingBridgeError(binary: string, platform: NodeJS.Platform): HarnessError {
+  return new HarnessError(
+    "bridge_not_found",
+    `this platform's jcode has no \`api-bridge\` subcommand, so the SDK needs ` +
+      `${bridgeFileName(platform)} next to \`${binary}\`, and it is not there. ` +
+      "The runtime package is incomplete: reinstall it, or pass `binary` with the path " +
+      `of a jcode install that ships ${bridgeFileName(platform)}.`,
+  );
+}
+
+export interface InstanceCommand {
+  program: string;
+  args: string[];
+}
+
+/** What to run for an instance, decided without touching the filesystem. */
+export interface InstanceLaunchPlan {
+  /** Started first and waited for. Absent where the bridge starts the daemon itself. */
+  daemon?: InstanceCommand;
+  bridge: InstanceCommand;
+  env: NodeJS.ProcessEnv;
+}
+
+export interface InstanceLaunchPlanInput {
+  binary: string;
+  /** Standalone bridge exe; required where the CLI cannot serve the bridge. */
+  standaloneBridge?: string;
+  jcodeHome: string;
+  runtimeDir: string;
+  socketPath: string;
+  options: Pick<LaunchOptions, "env" | "swarmModel" | "wakeMode">;
+  platform?: NodeJS.Platform;
+  baseEnv?: NodeJS.ProcessEnv;
+}
+
+export function planInstanceLaunch(input: InstanceLaunchPlanInput): InstanceLaunchPlan {
+  const platform = input.platform ?? process.platform;
+  const daemonSocket = path.join(input.runtimeDir, "jcode.sock");
+  const { options } = input;
+  const env: NodeJS.ProcessEnv = {
+    ...(input.baseEnv ?? process.env),
+    JCODE_HOME: input.jcodeHome,
+    JCODE_RUNTIME_DIR: input.runtimeDir,
+    JCODE_API_SOCKET: input.socketPath,
+    JCODE_SOCKET: daemonSocket,
+    // An empty private home always looks out of date, so the release updater
+    // would replace and restart the runtime mid-session: the client's turn fails
+    // and the restarted server is orphaned. The variable is inherited by every
+    // jcode process the instance spawns (argv is not), so it keeps the release
+    // auto-installer off in those too. The shared runtime still updates.
+    JCODE_NO_AUTO_UPDATE: "1",
+    ...options.env,
+    ...(options.swarmModel === undefined ? {} : { JCODE_SWARM_MODEL: options.swarmModel }),
+    ...(options.wakeMode === undefined ? {} : { JCODE_WAKE_MODE: options.wakeMode }),
+  };
+
+  if (cliServesApiBridge(platform)) {
+    return {
+      env,
+      bridge: {
+        program: input.binary,
+        // `--no-update` turns off the bridge's own update check, which also runs
+        // for source builds.
+        args: ["--no-update", "api-bridge", "--api-socket", input.socketPath],
+      },
+    };
+  }
+  if (input.standaloneBridge === undefined) throw missingBridgeError(input.binary, platform);
+  return {
+    env,
+    daemon: { program: input.binary, args: ["--no-update", "serve"] },
+    // The standalone bridge takes its two sockets positionally.
+    bridge: { program: input.standaloneBridge, args: [input.socketPath, daemonSocket] },
+  };
+}
+
+/** True when something accepts connections on `socketPath`'s endpoint. */
+function endpointAccepts(socketPath: string, timeoutMs = 1000): Promise<boolean> {
+  return new Promise((resolve) => {
+    const socket = net.connect(transportEndpoint(socketPath));
+    const done = (accepted: boolean) => {
+      socket.destroy();
+      resolve(accepted);
+    };
+    socket.setTimeout(timeoutMs, () => done(false));
+    socket.once("connect", () => done(true));
+    socket.once("error", () => done(false));
+  });
+}
+
+/**
+ * Kill a process and everything it started, without waiting.
+ *
+ * Windows has no process groups to signal: `process.kill(-pid)` throws and
+ * `process.kill(pid)` is TerminateProcess on that one process, leaving its
+ * helpers running and writing into the instance home. `taskkill /T` walks the
+ * tree. `/F` is required: without it taskkill only posts WM_CLOSE, which a
+ * console-less daemon never reads. Synchronous so the "exit" handler can use it.
+ */
+function killWindowsProcessTreeSync(pid: number): void {
+  spawnSync("taskkill", ["/PID", String(pid), "/T", "/F"], {
+    stdio: "ignore",
+    windowsHide: true,
+  });
+}
+
+function spawnFailure(binary: string, spawnError: NodeJS.ErrnoException): HarnessError {
+  const platformPackage = platformBinaryPackage();
+  return new HarnessError(
+    "jcode_not_found",
+    spawnError.code === "ENOENT"
+      ? `could not run \`${binary}\`: jcode is not installed, or not on PATH. ` +
+        (platformPackage
+          ? `The bundled runtime package (${platformPackage}) is missing. Reinstall without ` +
+            "--omit=optional, install jcode from https://jcode.sh, or pass `binary` with its full path."
+          : "Install jcode from https://jcode.sh, or pass `binary` with its full path.")
+      : `could not run \`${binary}\`: ${spawnError.message}`,
+  );
+}
+
+/** A process the launcher started, with how it ended. */
+interface StartedProcess {
+  child: ChildProcess;
+  program: string;
+  exited?: { code: number | null; signal: string | null };
+  spawnError?: NodeJS.ErrnoException;
+}
+
 /**
  * Start a private jcode instance and return once its API socket is accepting
  * connections.
  * Private instances never auto-update: they run the binary that launched them.
+ *
+ * Where the CLI has no `api-bridge` subcommand (Windows), the SDK starts the
+ * daemon with `serve` and then the standalone bridge shipped beside the CLI,
+ * which is what the Rust SDK does for the same reason.
  */
 export async function launchInstance(options: LaunchOptions = {}): Promise<LaunchedInstance> {
   const binary = options.binary ?? bundledJcodeBinary() ?? "jcode";
+  const platform = process.platform;
+  const standalone = !cliServesApiBridge(platform);
+  let standaloneBridge: string | undefined;
+  if (standalone) {
+    // Decide before creating an instance home, so a broken package leaks nothing
+    // and fails in milliseconds instead of after the startup timeout.
+    const pathEnv = process.env.PATH ?? process.env.Path;
+    if (resolveBinaryPath(binary, platform, pathEnv) === undefined) {
+      throw spawnFailure(binary, Object.assign(new Error("not found"), { code: "ENOENT" }));
+    }
+    standaloneBridge = findStandaloneBridge(binary, platform, pathEnv);
+    if (standaloneBridge === undefined) throw missingBridgeError(binary, platform);
+  }
+
   const ephemeral = options.jcodeHome === undefined;
   const jcodeHome =
     options.jcodeHome ??
@@ -534,6 +750,7 @@ export async function launchInstance(options: LaunchOptions = {}): Promise<Launc
   const runtimeDir = path.join(jcodeHome, "run");
   fs.mkdirSync(runtimeDir, { recursive: true, mode: 0o700 });
   const socketPath = path.join(runtimeDir, "jcode-api.sock");
+  const daemonSocketPath = path.join(runtimeDir, "jcode.sock");
 
   // A reused `jcodeHome` still holds the previous run's socket files. The
   // startup loop waits for the API socket to *appear*, so a leftover one makes
@@ -553,66 +770,84 @@ export async function launchInstance(options: LaunchOptions = {}): Promise<Launc
     inheritCredentials(userJcodeHome(), jcodeHome);
   }
 
-  const child = spawn(
+  const plan = planInstanceLaunch({
     binary,
-    // `--no-update` turns off the bridge's own update check, which also runs for
-    // source builds.
-    ["--no-update", "api-bridge", "--api-socket", socketPath],
-    {
-      cwd: options.workingDir ?? process.cwd(),
-      env: {
-        ...process.env,
-        JCODE_HOME: jcodeHome,
-        JCODE_RUNTIME_DIR: runtimeDir,
-        JCODE_API_SOCKET: socketPath,
-        JCODE_SOCKET: path.join(runtimeDir, "jcode.sock"),
-        // An empty private home always looks out of date, so the release updater
-        // would replace and restart the runtime mid-session: the client's turn fails
-        // and the restarted server is orphaned. The variable is inherited by every
-        // jcode process the instance spawns (argv is not), so it keeps the release
-        // auto-installer off in those too. The shared runtime still updates.
-        JCODE_NO_AUTO_UPDATE: "1",
-        ...options.env,
-        ...(options.swarmModel === undefined
-          ? {}
-          : { JCODE_SWARM_MODEL: options.swarmModel }),
-        ...(options.wakeMode === undefined ? {} : { JCODE_WAKE_MODE: options.wakeMode }),
-      },
-      stdio: ["ignore", "ignore", options.inheritStderr ? "inherit" : "pipe"],
-      detached: false,
-    },
-  );
+    standaloneBridge,
+    jcodeHome,
+    runtimeDir,
+    socketPath,
+    options,
+    platform,
+  });
 
   // Keep the last of stderr: when startup fails, the reason is in there, and
   // "timed out" alone sends the caller looking in the wrong place.
   let stderr = "";
-  child.stderr?.on("data", (chunk: Buffer) => {
-    stderr = (stderr + chunk.toString()).slice(-4000);
-  });
+  const start = (command: InstanceCommand): StartedProcess => {
+    const child = spawn(command.program, command.args, {
+      cwd: options.workingDir ?? process.cwd(),
+      env: plan.env,
+      stdio: ["ignore", "ignore", options.inheritStderr ? "inherit" : "pipe"],
+      detached: false,
+      // A GUI host has no console to share, so every console-subsystem child
+      // would otherwise open its own window on Windows. No effect elsewhere.
+      windowsHide: true,
+    });
+    const started: StartedProcess = { child, program: command.program };
+    child.stderr?.on("data", (chunk: Buffer) => {
+      stderr = (stderr + chunk.toString()).slice(-4000);
+    });
+    child.once("exit", (code, signal) => {
+      started.exited = { code, signal };
+    });
+    // A spawn failure (jcode not installed, which is the most likely first-run
+    // problem) emits "error" on the child. Node treats an unlistened "error" as
+    // a fatal throw from deep inside child_process, so without this the caller
+    // cannot catch it at all: their process dies with a raw ENOENT stack instead
+    // of being told to install jcode.
+    child.once("error", (error: NodeJS.ErrnoException) => {
+      started.spawnError = error;
+      started.exited = { code: null, signal: null };
+    });
+    return started;
+  };
 
-  let exited: { code: number | null; signal: string | null } | undefined;
-  child.once("exit", (code, signal) => {
-    exited = { code, signal };
-  });
+  let daemon: StartedProcess | undefined;
+  let bridge: StartedProcess | undefined;
+  if (plan.daemon) {
+    daemon = start(plan.daemon);
+  } else {
+    bridge = start(plan.bridge);
+  }
 
-  // A spawn failure (jcode not installed, which is the most likely first-run
-  // problem) emits "error" on the child. Node treats an unlistened "error" as
-  // a fatal throw from deep inside child_process, so without this the caller
-  // cannot catch it at all: their process dies with a raw ENOENT stack instead
-  // of being told to install jcode.
-  let spawnError: NodeJS.ErrnoException | undefined;
-  child.once("error", (error: NodeJS.ErrnoException) => {
-    spawnError = error;
-    exited = { code: null, signal: null };
-  });
+  const started = (): StartedProcess[] =>
+    [daemon, bridge].filter((proc): proc is StartedProcess => proc !== undefined);
 
+  const stopProcess = async (proc: StartedProcess): Promise<void> => {
+    if (proc.exited !== undefined) return;
+    const pid = proc.child.pid;
+    if (platform === "win32" && pid !== undefined) killWindowsProcessTreeSync(pid);
+    else proc.child.kill("SIGTERM");
+    // Give it a moment to unwind before insisting.
+    await new Promise<void>((resolve) => {
+      const timer = setTimeout(() => {
+        proc.child.kill("SIGKILL");
+        resolve();
+      }, 3000);
+      timer.unref?.();
+      proc.child.once("exit", () => {
+        clearTimeout(timer);
+        resolve();
+      });
+    });
+  };
 
   const shutdown = async (): Promise<void> => {
     // A spawn that never started has no daemon to stop and nothing to wait
     // for. Running the full shutdown here would spend its whole budget trying
     // to talk to a daemon that does not exist, and the instance home would be
     // left behind by the very error path that is supposed to clean it up.
-    if (spawnError) {
+    if (started().every((proc) => proc.spawnError)) {
       if (ephemeral) removeInstanceHome(jcodeHome);
       return;
     }
@@ -626,23 +861,10 @@ export async function launchInstance(options: LaunchOptions = {}): Promise<Launc
     // daemon starts shutting down, so doing this after the bridge dies races
     // a window where `server stop` reports "no running server found" and the
     // daemon is simply leaked.
-    await stopInstanceDaemon(binary, jcodeHome, runtimeDir);
-
-    if (exited === undefined) {
-      child.kill("SIGTERM");
-      // Give it a moment to unwind before insisting.
-      await new Promise<void>((resolve) => {
-        const timer = setTimeout(() => {
-          child.kill("SIGKILL");
-          resolve();
-        }, 3000);
-        timer.unref?.();
-        child.once("exit", () => {
-          clearTimeout(timer);
-          resolve();
-        });
-      });
-    }
+    // On Windows the SDK started the daemon itself and owns its process.
+    if (daemon) await stopProcess(daemon);
+    else await stopInstanceDaemon(binary, jcodeHome, runtimeDir);
+    if (bridge) await stopProcess(bridge);
 
     if (ephemeral) {
       // Even after the daemon is asked to stop, work it already started can
@@ -676,10 +898,17 @@ export async function launchInstance(options: LaunchOptions = {}): Promise<Launc
   // connection. Node runs "exit" handlers on a normal exit and after an
   // uncaught exception, which covers everything short of SIGKILL.
   const reapOnExit = () => {
-    try {
-      if (exited === undefined) child.kill("SIGTERM");
-    } catch {
-      // Already gone.
+    for (const proc of started()) {
+      try {
+        if (proc.exited !== undefined) continue;
+        if (platform === "win32" && proc.child.pid !== undefined) {
+          killWindowsProcessTreeSync(proc.child.pid);
+        } else {
+          proc.child.kill("SIGTERM");
+        }
+      } catch {
+        // Already gone.
+      }
     }
     // The daemon calls setsid(), so it leads its own session and no signal
     // aimed at the bridge can reach it. Killing the bridge alone is exactly
@@ -690,16 +919,7 @@ export async function launchInstance(options: LaunchOptions = {}): Promise<Launc
       // chance to wait for a graceful shutdown, and a SIGTERM'd daemon would
       // still be flushing when this process is gone, recreating the very
       // directory being removed below.
-      try {
-        // Negative pid: the daemon leads a group, so its helpers go with it.
-        process.kill(-pid, "SIGKILL");
-      } catch {
-        try {
-          process.kill(pid, "SIGKILL");
-        } catch {
-          // Already gone.
-        }
-      }
+      killDaemonNowSync(pid);
     }
 
     // Remove the home too. Reaping the daemon alone still leaves a temp
@@ -715,38 +935,38 @@ export async function launchInstance(options: LaunchOptions = {}): Promise<Launc
   };
   process.once("exit", reapOnExit);
 
+  const startupFailure = (): HarnessError | undefined => {
+    for (const proc of started()) {
+      if (proc.spawnError) return spawnFailure(proc.program, proc.spawnError);
+      if (proc.exited) {
+        return new HarnessError(
+          "startup_failed",
+          `jcode exited during startup (code ${proc.exited.code}, signal ${proc.exited.signal})` +
+            (stderr ? `:\n${stderr.trim()}` : ""),
+        );
+      }
+    }
+    return undefined;
+  };
+
   const deadline = Date.now() + (options.startupTimeoutMs ?? 30_000);
   while (Date.now() < deadline) {
-    if (spawnError) {
+    const failure = startupFailure();
+    if (failure) {
       process.removeListener("exit", reapOnExit);
       await shutdown();
-      const binaryName = binary;
-      const platformPackage = platformBinaryPackage();
-      throw new HarnessError(
-        "jcode_not_found",
-        spawnError.code === "ENOENT"
-          ? `could not run \`${binaryName}\`: jcode is not installed, or not on PATH. ` +
-            (platformPackage
-              ? `The bundled runtime package (${platformPackage}) is missing. Reinstall without ` +
-                "--omit=optional, install jcode from https://jcode.sh, or pass `binary` with its full path."
-              : "Install jcode from https://jcode.sh, or pass `binary` with its full path.")
-          : `could not run \`${binaryName}\`: ${spawnError.message}`,
-      );
+      throw failure;
     }
-    if (exited) {
-      process.removeListener("exit", reapOnExit);
-      await shutdown();
-      throw new HarnessError(
-        "startup_failed",
-        `jcode exited during startup (code ${exited.code}, signal ${exited.signal})` +
-          (stderr ? `:\n${stderr.trim()}` : ""),
-      );
-    }
-    if (fs.existsSync(socketPath)) {
+    // The bridge dials the daemon, so the daemon has to be accepting first.
+    // Dial rather than look for a file: Windows named pipes have no file.
+    if (daemon && !bridge) {
+      if (await endpointAccepts(daemonSocketPath)) bridge = start(plan.bridge);
+    } else if (bridge && (standalone ? await endpointAccepts(socketPath) : fs.existsSync(socketPath))) {
       return {
         socketPath,
         jcodeHome,
-        process: child,
+        process: bridge.child,
+        ...(daemon ? { daemonProcess: daemon.child } : {}),
         shutdown: async () => {
           process.removeListener("exit", reapOnExit);
           await shutdown();

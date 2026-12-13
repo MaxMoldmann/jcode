@@ -79,7 +79,9 @@ jobs:
             --pattern 'jcode-macos-x86_64.tar.gz' \
             --pattern 'jcode-macos-aarch64.tar.gz' \
             --pattern 'jcode-windows-x86_64.tar.gz' \
-            --pattern 'jcode-windows-aarch64.tar.gz'
+            --pattern 'jcode-windows-aarch64.tar.gz' \
+            --pattern 'jcode-harness-api-bridge-windows-x86_64.tar.gz' \
+            --pattern 'jcode-harness-api-bridge-windows-aarch64.tar.gz'
 
       - name: Prepare platform packages
         working-directory: ${{ github.workspace }}
