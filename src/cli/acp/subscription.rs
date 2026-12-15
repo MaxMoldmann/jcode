@@ -7,7 +7,11 @@ use crate::protocol::Request;
 /// client-side account countdown, so ACP always delegates usage/rate-limit
 /// account failover to the daemon (`supports_server_failover`), which applies
 /// the configured pool rules and retries the same turn.
-fn acp_subscription(id: u64, cwd: &std::path::Path, target_session_id: Option<String>) -> Request {
+pub(super) fn acp_subscription(
+    id: u64,
+    cwd: &std::path::Path,
+    target_session_id: Option<String>,
+) -> Request {
     Request::Subscribe {
         system_prompt: None,
         tool_allowlist: None,
