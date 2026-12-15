@@ -15,7 +15,7 @@ use crate::launch::{LaunchOptions, LaunchedInstance, ensure_runtime, launch_inst
 use crate::ssh::{SshConnectOptions, SshProcess, SshTransport};
 use jcode_harness_api::{
     API_VERSION_MAJOR, ApiEvent, ApiRequest, ClientFrame, HistoryMessage, ModelRouteInfo,
-    PermissionDecision, ServerFrame, SessionInfo, SessionToolDefinition, TextMatch,
+    PermissionDecision, ServerFrame, SessionInfo, SessionShell, SessionToolDefinition, TextMatch,
     ToolConfiguration, api_socket_path, read_frame, write_frame,
 };
 use std::cell::Cell;
@@ -76,6 +76,9 @@ pub struct CreateSessionOptions {
     pub read_only: bool,
     /// Exact tool names permitted. Empty permits no tools.
     pub tool_allowlist: Option<Vec<String>>,
+    /// Ephemeral session shell: environment overlay and ordered PATH entries.
+    /// Values may be credentials and are not persisted by the runtime.
+    pub shell: Option<SessionShell>,
 }
 
 /// A duplex byte transport. Lets tests and future WebSockets plug in.
@@ -890,18 +893,7 @@ impl JcodeClient {
                 system_prompt: options.system_prompt,
                 tool_allowlist: options.tool_allowlist,
                 read_only: options.read_only,
-            })?
-            .event
-        {
-            ApiEvent::Attached { session } => Ok(session),
-            other => Err(unexpected("attached", &other)),
-        }
-    }
-
-    pub fn attach_session(&self, session_id: &str) -> Result<SessionInfo> {
-        match self
-            .request_ok(ApiRequest::AttachSession {
-                session_id: session_id.to_string(),
+                shell: options.shell,
             })?
             .event
         {
@@ -1613,6 +1605,8 @@ impl JcodeClient {
 }
 
 mod run;
+#[path = "client/session_shell.rs"]
+mod session_shell;
 mod session_tools;
 mod types;
 pub use types::*;

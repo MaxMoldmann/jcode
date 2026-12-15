@@ -214,6 +214,7 @@ fn test_subscribe_request_roundtrip_preserves_session_takeover_flags() -> Result
         crash_on_disconnect: true,
         continue_on_disconnect: true,
         terminal_env: vec![("ZELLIJ_SESSION_NAME".to_string(), "sessionB".to_string())],
+        shell: None,
     };
     let json = serde_json::to_string(&req)?;
     assert!(json.contains("\"type\":\"subscribe\""));
@@ -235,6 +236,7 @@ fn test_subscribe_request_roundtrip_preserves_session_takeover_flags() -> Result
         crash_on_disconnect,
         continue_on_disconnect,
         terminal_env,
+        shell: _,
     } = decoded
     else {
         return Err(anyhow!("expected Subscribe"));
@@ -276,6 +278,7 @@ fn test_subscribe_request_defaults_optional_flags() -> Result<()> {
         crash_on_disconnect,
         continue_on_disconnect,
         terminal_env,
+        shell: _,
     } = decoded
     else {
         return Err(anyhow!("expected Subscribe"));
@@ -303,6 +306,7 @@ fn test_resume_session_defaults_sync_flags() -> Result<()> {
         client_instance_id,
         client_has_local_history,
         allow_session_takeover,
+        shell: _,
     } = decoded
     else {
         return Err(anyhow!("expected ResumeSession"));

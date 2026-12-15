@@ -854,6 +854,18 @@ mod tests {
             Agent::new_with_initial_working_dir(provider, registry, home.path().to_str());
         agent.set_system_prompt("debug context sentinel");
         let agent = Arc::new(AsyncMutex::new(agent));
+        let session_id = agent.lock().await.session_id().to_string();
+        crate::session_env::set_session_shell(
+            &session_id,
+            crate::session_env::SessionShell {
+                env: HashMap::from([(
+                    "DEBUG_CONTEXT_SHELL_SECRET".into(),
+                    "private-context-value".into(),
+                )]),
+                path: vec!["/opt/private-context-path".into()],
+            },
+        )
+        .unwrap();
         let jobs = Arc::new(RwLock::new(HashMap::new()));
         let before = agent.lock().await.debug_info()["session"].clone();
         for _ in 0..2 {
@@ -861,6 +873,9 @@ mod tests {
                 execute_debug_command(agent.clone(), "agent:context", jobs.clone(), None, None)
                     .await
                     .unwrap();
+            assert!(!output.contains("private-context-value"));
+            assert!(!output.contains("DEBUG_CONTEXT_SHELL_SECRET"));
+            assert!(!output.contains("/opt/private-context-path"));
             let context: serde_json::Value = serde_json::from_str(&output).unwrap();
             assert_eq!(context["mode"], "regular");
             assert_eq!(context["system_prompt"]["static"], "debug context sentinel");
@@ -879,10 +894,15 @@ mod tests {
         )
         .await
         .unwrap();
+        assert!(!output.contains("private-context-value"));
+        assert!(!output.contains("/opt/private-context-path"));
         let prepared: serde_json::Value = serde_json::from_str(&output).unwrap();
         assert_eq!(prepared["tools_locked"], true);
         assert_eq!(prepared["prepared_tools"], prepared["effective_tools"]);
         let inspected = agent.lock().await.debug_context().await;
+        let inspected_json = serde_json::to_string(&inspected).unwrap();
+        assert!(!inspected_json.contains("private-context-value"));
+        assert!(!inspected_json.contains("/opt/private-context-path"));
         assert_eq!(inspected["effective_tools"], prepared["prepared_tools"]);
         assert_eq!(
             inspected["locked_tool_names"],
@@ -913,6 +933,10 @@ mod tests {
             "Desktop takes priority over canary"
         );
         assert_eq!(context["tools_locked"], false);
+        let context_json = serde_json::to_string(&context).unwrap();
+        assert!(!context_json.contains("private-context-value"));
+        assert!(!context_json.contains("/opt/private-context-path"));
+        crate::session_env::remove_session_env(&session_id);
     }
 
     #[tokio::test]

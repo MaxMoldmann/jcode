@@ -13,6 +13,7 @@ fn create_session_system_prompt_roundtrip_and_legacy_default() {
             system_prompt: Some(prompt.into()),
             tool_allowlist: None,
             read_only: false,
+            shell: None,
         };
         let wire = serde_json::to_value(&request).unwrap();
         assert_eq!(wire["system_prompt"], prompt);
@@ -348,9 +349,11 @@ fn request_roundtrip() {
             system_prompt: None,
             tool_allowlist: None,
             read_only: false,
+            shell: None,
         },
         ApiRequest::AttachSession {
             session_id: "s1".into(),
+            shell: None,
         },
         ApiRequest::Cancel {
             session_id: "s1".into(),

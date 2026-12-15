@@ -249,6 +249,10 @@ pub enum Request {
         /// Connecting app name from the API Hello (e.g. `jcode-ios/0.3.0`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         client_name: Option<String>,
+        /// Ephemeral session shell (environment overlay and ordered PATH
+        /// entries) bound to the created or attached session.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        shell: Option<jcode_session_types::SessionShell>,
     },
 
     /// Declare that this client is intentionally detaching before its transport
@@ -316,6 +320,9 @@ pub enum Request {
         /// Connecting app name from the API Hello (e.g. `jcode-ios/0.3.0`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         client_name: Option<String>,
+        /// Ephemeral session shell re-supplied for the resumed session.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        shell: Option<jcode_session_types::SessionShell>,
     },
 
     /// Resume/continue every live session that was interrupted and would
@@ -516,6 +523,13 @@ pub enum Request {
     SetSessionEnv {
         id: u64,
         env: std::collections::HashMap<String, String>,
+    },
+
+    /// Replace the active session's process-local shell (environment and PATH).
+    #[serde(rename = "set_session_shell")]
+    SetSessionShell {
+        id: u64,
+        shell: jcode_session_types::SessionShell,
     },
 
     /// Bookmark (`saved: true`, optional label) or unbookmark the active
@@ -966,15 +980,17 @@ pub use events::{AccountUsageSnapshot, AccountUsageWindow, ServerEvent, TurnIden
 
 impl std::fmt::Debug for Request {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if let Self::SetSessionEnv { id, .. } = self {
-            return f
-                .debug_struct("SetSessionEnv")
-                .field("id", id)
-                .field("env", &"[REDACTED]")
-                .finish();
-        }
         match serde_json::to_value(self) {
-            Ok(value) => std::fmt::Debug::fmt(&value, f),
+            Ok(mut value) => {
+                if let Some(object) = value.as_object_mut() {
+                    for secret in ["shell", "env"] {
+                        if object.contains_key(secret) {
+                            object.insert(secret.to_string(), serde_json::json!("[REDACTED]"));
+                        }
+                    }
+                }
+                std::fmt::Debug::fmt(&value, f)
+            }
             Err(_) => f.write_str("Request([unavailable])"),
         }
     }
@@ -997,5 +1013,67 @@ mod session_env_tests {
         assert_eq!(decoded.id(), 42);
         assert!(!format!("{decoded:?}").contains("private-secret"));
         assert!(!format!("{decoded:?}").contains("TOKEN"));
+    }
+
+    #[test]
+    fn session_shell_roundtrips_on_create_attach_and_set_without_debug_secrets() {
+        let shell = jcode_session_types::SessionShell {
+            env: [("TASK_KEY".into(), "private-secret".into())].into(),
+            path: vec!["/private/path".into()],
+        };
+        for request in [
+            Request::Subscribe {
+                id: 43,
+                system_prompt: None,
+                tool_allowlist: None,
+                supports_pdf_panels: false,
+                supports_user_response: false,
+                supports_server_failover: false,
+                supports_turn_identity: false,
+                working_dir: Some("/workspace".into()),
+                selfdev: None,
+                target_session_id: None,
+                require_live: false,
+                relay_handoff: None,
+                client_instance_id: None,
+                client_has_local_history: false,
+                history_base: None,
+                allow_session_takeover: false,
+                crash_on_disconnect: false,
+                continue_on_disconnect: false,
+                terminal_env: vec![],
+                client_name: None,
+                shell: Some(shell.clone()),
+            },
+            Request::ResumeSession {
+                id: 44,
+                session_id: "session-1".into(),
+                client_instance_id: None,
+                client_has_local_history: false,
+                allow_session_takeover: false,
+                client_name: None,
+                shell: Some(shell.clone()),
+            },
+            Request::SetSessionShell {
+                id: 45,
+                shell: shell.clone(),
+            },
+        ] {
+            let json = serde_json::to_value(&request).unwrap();
+            let decoded: Request = serde_json::from_value(json).unwrap();
+            assert_eq!(decoded.id(), request.id());
+            let decoded_shell = match &decoded {
+                Request::Subscribe { shell, .. } | Request::ResumeSession { shell, .. } => {
+                    shell.as_ref()
+                }
+                Request::SetSessionShell { shell, .. } => Some(shell),
+                _ => panic!("unexpected shell request"),
+            };
+            assert_eq!(decoded_shell, Some(&shell));
+            let debug = format!("{decoded:?}");
+            assert!(!debug.contains("private-secret"), "{debug}");
+            assert!(!debug.contains("TASK_KEY"), "{debug}");
+            assert!(!debug.contains("/private/path"), "{debug}");
+        }
     }
 }

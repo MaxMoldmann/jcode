@@ -197,10 +197,10 @@ fn select(env: &HashMap<String, String>, profile: Profile) -> Result<reqwest::Cl
 
 // Called while the registry write lock is held. Selection holds its read lock,
 // so replacement cannot race a stale cache insertion. In-flight clones survive.
-pub(crate) fn prune(envs: &HashMap<String, HashMap<String, String>>) {
+pub(crate) fn prune(envs: &HashMap<String, crate::session_env::SessionShell>) {
     let configs: Vec<_> = envs
         .values()
-        .filter_map(|env| ProxyConfig::resolve(env, daemon_env))
+        .filter_map(|shell| ProxyConfig::resolve(&shell.env, daemon_env))
         .collect();
     CACHE
         .lock()

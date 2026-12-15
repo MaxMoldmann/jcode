@@ -34,6 +34,7 @@ import {
   type RuntimeCommand,
   type ServerFrame,
   type SessionInfo,
+  type SessionShell,
   type SessionToolDefinition,
   type TextMatch,
   type TodoEffects,
@@ -173,6 +174,8 @@ export interface CreateSessionOptions {
   systemPrompt?: string;
   /** Configured before createSession resolves, before any model turn starts. */
   tools?: SessionToolsOptions;
+  /** Ephemeral shell: environment overlay and ordered PATH entries. Never persisted. */
+  shell?: SessionShell;
 }
 
 export interface GlobalEventsOptions {
@@ -497,7 +500,7 @@ export class JcodeClient extends EventEmitter {
   }
 
   async createSession(options?: string | CreateSessionOptions): Promise<SessionInfo> {
-    const { workingDir, systemPrompt, tools, readOnly, toolAllowlist } = typeof options === "string" ? { workingDir: options } : (options ?? {});
+    const { workingDir, systemPrompt, tools, readOnly, toolAllowlist, shell } = typeof options === "string" ? { workingDir: options } : (options ?? {});
     if ((readOnly || toolAllowlist !== undefined) && !this.supports("session_tool_policy")) {
       throw new HarnessError("unsupported", "This harness does not support session_tool_policy");
     }
@@ -506,7 +509,7 @@ export class JcodeClient extends EventEmitter {
       prepareTools(tools);
     }
     const frame = await this.expectReply(
-      { req: "create_session", working_dir: workingDir, system_prompt: systemPrompt, read_only: readOnly, tool_allowlist: toolAllowlist },
+      { req: "create_session", working_dir: workingDir, system_prompt: systemPrompt, read_only: readOnly, tool_allowlist: toolAllowlist, shell },
       "attached",
     );
     if (tools) await this.configureTools(frame.session.session_id, tools);
@@ -562,9 +565,9 @@ export class JcodeClient extends EventEmitter {
       output: value.output, error: value.error }, "ok");
   }
 
-  async attachSession(sessionId: string): Promise<SessionInfo> {
+  async attachSession(sessionId: string, shell?: SessionShell): Promise<SessionInfo> {
     const frame = await this.expectReply(
-      { req: "attach_session", session_id: sessionId },
+      { req: "attach_session", session_id: sessionId, shell },
       "attached",
     );
     return frame.session;
@@ -1001,6 +1004,11 @@ export class JcodeClient extends EventEmitter {
   /** Replace the session's process-local environment overlay. Empty clears it. */
   async setSessionEnv(sessionId: string, env: Record<string, string>): Promise<void> {
     await this.requestOk({ req: "set_session_env", session_id: sessionId, env });
+  }
+
+  /** Replace the session's process-local shell (environment and ordered PATH). */
+  async setSessionShell(sessionId: string, shell: SessionShell): Promise<void> {
+    await this.requestOk({ req: "set_session_shell", session_id: sessionId, shell });
   }
 
   /** Bookmark or unbookmark a session. A label also becomes its title. */

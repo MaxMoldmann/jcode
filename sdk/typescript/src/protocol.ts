@@ -170,6 +170,12 @@ export interface SessionToolDefinition {
   parameters: Record<string, unknown>;
 }
 
+/** Ephemeral session shell: environment overlay and ordered PATH entries. */
+export interface SessionShell {
+  env?: Record<string, string>;
+  path?: string[];
+}
+
 /** Wire-level session tool policy. Callback functions never cross the wire. */
 export interface ToolConfiguration {
   enabled?: string[] | null;
@@ -183,8 +189,8 @@ export type ApiRequest =
   | { req: "archive_session"; session_id: string }
   | { req: "restore_session"; session_id: string }
   | { req: "set_retention_policy"; archive_after_days?: number }
-  | { req: "create_session"; working_dir?: string; system_prompt?: string; read_only?: boolean; tool_allowlist?: string[] }
-  | { req: "attach_session"; session_id: string }
+  | { req: "create_session"; working_dir?: string; system_prompt?: string; read_only?: boolean; tool_allowlist?: string[]; shell?: SessionShell }
+  | { req: "attach_session"; session_id: string; shell?: SessionShell }
   | { req: "fork_session"; session_id: string }
   | { req: "transfer_session"; session_id: string }
   | { req: "detach_session"; session_id: string }
@@ -238,6 +244,7 @@ export type ApiRequest =
   | { req: "compact"; session_id: string }
   | { req: "rename_session"; session_id: string; title?: string }
   | { req: "set_session_env"; session_id: string; env: Record<string, string> }
+  | { req: "set_session_shell"; session_id: string; shell: SessionShell }
   | { req: "set_session_saved"; session_id: string; saved: boolean; label?: string }
   | {
       req: "applet_action";
@@ -597,6 +604,7 @@ export const KNOWN_REQUEST_KINDS = [
   "compact",
   "rename_session",
   "set_session_env",
+  "set_session_shell",
   "set_session_saved",
   "applet_action",
   "close_applet",

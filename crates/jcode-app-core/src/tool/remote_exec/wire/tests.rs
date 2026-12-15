@@ -13,7 +13,61 @@ fn call(id: u64) -> Frame {
         tool_call_id: "call_456".into(),
         working_dir: Some("/workspace/project".into()),
         bash_terminal_v1: Some(30_000),
+        shell: Some(crate::session_env::SessionShell {
+            env: std::collections::HashMap::from([(
+                "TASK_SHELL_KEY".into(),
+                "fixture-value".into(),
+            )]),
+            path: vec!["/opt/fixture/bin".into()],
+        }),
     }
+}
+
+/// A peer that predates the per-call shell sends and expects the seven-element
+/// tuple, so a call without a shell must keep that payload and still decode.
+#[tokio::test]
+async fn call_without_a_shell_keeps_the_seven_element_payload() -> Result<()> {
+    let id = 9;
+    let frame = Frame::Call {
+        id,
+        name: "read".into(),
+        input: json!({"file_path": "/opt/execution/guest.py"}),
+        session_id: "legacy::session".into(),
+        message_id: "m".into(),
+        tool_call_id: "t".into(),
+        working_dir: None,
+        bash_terminal_v1: None,
+        shell: None,
+    };
+    let mut encoded = Vec::new();
+    Wire::FormV1.encode(&frame, &mut encoded)?;
+    let mut input = encoded.as_slice();
+    let (tag, payload) = jcode_form_wire::take(&mut input, Channel::Worker, MAX_FRAME)?;
+    assert_eq!(tag, Tag::Call);
+    let tuple: Vec<serde_json::Value> = serde_json::from_slice(&payload[8..])?;
+    assert_eq!(
+        tuple.len(),
+        7,
+        "a call without a shell keeps the element count older peers expect"
+    );
+
+    let (mut tx, rx) = duplex(encoded.len());
+    let mut reader = BufReader::new(rx);
+    let send = async {
+        tx.write_all(&encoded).await?;
+        tx.shutdown().await
+    };
+    let receive = async {
+        let received = Wire::FormV1.read(&mut reader).await?.expect("one frame");
+        assert_eq!(
+            serde_json::to_value(received)?,
+            serde_json::to_value(&frame)?
+        );
+        Ok::<_, anyhow::Error>(())
+    };
+    let (sent, received) = tokio::join!(send, receive);
+    sent?;
+    received
 }
 
 fn result(id: u64, output: &str, error: Option<&str>) -> Frame {

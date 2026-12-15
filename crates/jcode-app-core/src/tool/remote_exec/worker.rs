@@ -83,7 +83,19 @@ async fn execute_backgroundable(
     let call_id = ctx.tool_call_id.clone();
     let registry = registry.clone();
     let tool_name = name.clone();
-    let work = tokio::spawn(async move { registry.execute_local(&tool_name, input, ctx).await });
+    let shell = crate::session_env::current_call_shell();
+    let work = tokio::spawn(async move {
+        match shell {
+            Some(shell) => {
+                crate::session_env::with_call_shell(
+                    shell,
+                    registry.execute_local(&tool_name, input, ctx),
+                )
+                .await
+            }
+            None => registry.execute_local(&tool_name, input, ctx).await,
+        }
+    });
     // Aborting the outer call (gateway Cancel, disconnect) must still stop
     // foreground work. Disarmed once the work is adopted by the background.
     struct AbortGuard(Option<tokio::task::AbortHandle>);
@@ -268,6 +280,7 @@ where
                 tool_call_id,
                 working_dir,
                 bash_terminal_v1,
+                shell,
             } => {
                 let session_bound = working_dir.is_none()
                     && binding
@@ -325,22 +338,40 @@ where
                         };
                         let call_id = images.as_ref().map(|_| ctx.tool_call_id.clone());
                         let result = if shared {
-                            crate::tool::bash::SHARED_DEVICE_CALL
-                                .scope((), registry.execute_local(&name, input, ctx))
-                                .await
+                            let call = crate::tool::bash::SHARED_DEVICE_CALL
+                                .scope((), registry.execute_local(&name, input, ctx));
+                            match shell {
+                                Some(shell) => crate::session_env::with_call_shell(shell, call).await,
+                                None => call.await,
+                            }
                         } else if let Some((ms, deadline)) = terminal {
                             // Only the gateway can adopt this call. Bound even
                             // pre-launch waits, allowing time to reap on expiry.
                             let work = crate::tool::bash::TERMINAL_CALL
                                 .scope((ms, deadline), registry.execute_local(&name, input, ctx));
-                            match tokio::time::timeout_at(deadline + Duration::from_secs(10), work).await {
+                            let expiry = deadline + Duration::from_secs(10);
+                            let work = match shell {
+                                Some(shell) => {
+                                    tokio::time::timeout_at(
+                                        expiry,
+                                        crate::session_env::with_call_shell(shell, work),
+                                    )
+                                    .await
+                                }
+                                None => tokio::time::timeout_at(expiry, work).await,
+                            };
+                            match work {
                                 Ok(result) => result,
                                 Err(_) => Ok(ToolOutput::new(
                                     "Bash outcome unconfirmed. Check for partial effects and do not replay."
                                 ).with_metadata(serde_json::json!({"bash_outcome_unknown": true, "exit_code": null}))),
                             }
                         } else {
-                            execute_backgroundable(&registry, name.clone(), input, ctx).await
+                            let call = execute_backgroundable(&registry, name.clone(), input, ctx);
+                            match shell {
+                                Some(shell) => crate::session_env::with_call_shell(shell, call).await,
+                                None => call.await,
+                            }
                         };
                         if let (Some(images), Some(id), Ok(output)) = (images, call_id, &result) {
                             images.remember(id, output);

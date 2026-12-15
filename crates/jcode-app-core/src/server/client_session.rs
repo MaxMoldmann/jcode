@@ -1213,6 +1213,7 @@ pub(super) async fn handle_resume_session(
     swarm_event_tx: &broadcast::Sender<SwarmEvent>,
     supports_pdf_panels: bool,
     supports_turn_identity: bool,
+    shell: Option<crate::session_env::SessionShell>,
 ) -> Result<Arc<Mutex<Agent>>> {
     let resume_start = Instant::now();
     let incoming_client_instance_id = client_instance_id.map(str::to_string);
@@ -1429,6 +1430,7 @@ pub(super) async fn handle_resume_session(
         }
 
         switch_client_session(client_session_id, client_connection_id, &session_id);
+        super::session_shell_control::bind_resume_shell(&session_id, shell.as_ref())?;
 
         let hosted = hosted_reopen::Reopen::start(live_target_agent, false).await;
         send_resume_todos(&session_id, writer).await?;
@@ -1718,6 +1720,7 @@ pub(super) async fn handle_resume_session(
             };
 
             resume_guard.publish(Arc::clone(agent)).await?;
+            super::session_shell_control::bind_resume_shell(&session_id, shell.as_ref())?;
             lap("sessions");
             crate::runtime_memory_log::emit_event(
                 crate::runtime_memory_log::RuntimeMemoryLogEvent::new(

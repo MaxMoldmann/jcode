@@ -93,6 +93,7 @@ impl Tool for Speech {
             message_id: ctx.message_id,
             tool_call_id: ctx.tool_call_id,
             working_dir: None,
+            shell: None,
         })?;
         // This is a queue receipt, not a wait for audio playback. Do not
         // replay speech or return arbitrary attachments after a lost reply.

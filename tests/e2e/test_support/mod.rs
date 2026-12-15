@@ -381,6 +381,7 @@ impl WsTestClient {
             client_has_local_history: false,
             allow_session_takeover: false,
             terminal_env: Vec::new(),
+            shell: None,
         })
         .await
     }
@@ -417,6 +418,7 @@ impl WsTestClient {
             client_name: None,
             client_has_local_history: false,
             allow_session_takeover: false,
+            shell: _,
         })
         .await
     }

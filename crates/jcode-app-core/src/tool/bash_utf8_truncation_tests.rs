@@ -81,7 +81,8 @@ fn build_shell_command_uses_disk_backed_scratch_directory() {
     let expected = expected.to_string_lossy().into_owned();
     assert_eq!(paths, vec![expected.as_str(), expected.as_str()]);
     assert!(std::path::Path::new(&expected).is_dir());
-    let detached = super::build_detached_shell_wrapper(":");
+    let detached =
+        super::build_detached_shell_wrapper(":", &crate::session_env::SessionShell::default());
     for key in ["TMPDIR", "JCODE_SCRATCH_DIR"] {
         let value = detached.get_envs().find(|(k, _)| *k == key).unwrap().1;
         assert_eq!(value, Some(std::ffi::OsStr::new(&expected)));
