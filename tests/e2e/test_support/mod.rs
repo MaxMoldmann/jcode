@@ -418,7 +418,7 @@ impl WsTestClient {
             client_name: None,
             client_has_local_history: false,
             allow_session_takeover: false,
-            shell: _,
+            shell: None,
         })
         .await
     }
