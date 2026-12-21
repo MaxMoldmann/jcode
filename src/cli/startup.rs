@@ -576,7 +576,6 @@ fn should_spawn_background_update_check(args: &Args) -> bool {
 
 fn should_spawn_background_update_check_with_config(args: &Args, check_updates: bool) -> bool {
     // An update can exec the client, breaking the bridge's live SDK streams.
-    #[cfg(unix)]
     if matches!(args.command, Some(Command::ApiBridge { .. })) {
         return false;
     }
@@ -701,7 +700,6 @@ mod tests {
             &["jcode", "run", "--", "--temporary-server"],
             &["jcode", "server", "serverless-gateway"],
             &["jcode", "--ssh", "remote", "serve"],
-            #[cfg(unix)]
             &["jcode", "api-bridge"],
         ] {
             assert_eq!(runtime_worker_threads(&parse_args(argv)), None, "{argv:?}");
@@ -930,7 +928,6 @@ mod tests {
         assert!(should_auto_install_update(&args));
     }
 
-    #[cfg(unix)]
     #[test]
     fn api_bridge_skips_background_update_checks() {
         for argv in [

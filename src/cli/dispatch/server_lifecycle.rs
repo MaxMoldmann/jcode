@@ -69,7 +69,6 @@ pub(super) async fn run_laptop(
 }
 
 /// A serverless API endpoint must never poll the local daemon spawner.
-#[cfg(unix)]
 pub(super) async fn prepare_api_daemon(
     serverless: bool,
     ready: impl std::future::Future<Output = bool>,
