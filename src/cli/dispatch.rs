@@ -46,6 +46,14 @@ fn validate_serverless_context_guard(required: bool, serverless: bool) -> Result
     Ok(())
 }
 
+fn ensure_api_bridge_stdio_supported(stdio: bool, platform_supports_stdio: bool) -> Result<()> {
+    anyhow::ensure!(
+        !stdio || platform_supports_stdio,
+        "api-bridge --stdio is only supported on Unix; use --api-socket on Windows"
+    );
+    Ok(())
+}
+
 pub(crate) async fn run_main(mut args: Args) -> Result<()> {
     // A pooled relay outlives its launcher. Carry the caller's policy into
     // the child and the pool key, not just the startup update check.
@@ -107,6 +115,12 @@ pub(crate) async fn run_main(mut args: Args) -> Result<()> {
         // A remote session ID and working directory belong to the remote host.
         // Do not run local resume lookup, provider bootstrap, or self-dev setup.
         return boxed_command(|| super::ssh::run(args)).await;
+    }
+    // Reject a local Windows stdio bridge before serverless setup can exchange
+    // a grant or start a daemon for a mode that cannot run locally. `--ssh`
+    // returns above, so commands forwarded to a remote Unix host keep working.
+    if let Some(Command::ApiBridge { stdio, .. }) = &args.command {
+        ensure_api_bridge_stdio_supported(*stdio, cfg!(unix))?;
     }
     // Import is a narrow stdin-only credential operation. Do not trigger config
     // migrations, provider discovery, or unrelated credential imports first.
@@ -540,12 +554,7 @@ pub(crate) async fn run_main(mut args: Args) -> Result<()> {
         }) => {
             validate_serverless_context_guard(require_serverless_context, args.serverless)?;
             #[cfg(not(unix))]
-            if stdio {
-                let _ = cleanup_on_eof;
-                anyhow::bail!(
-                    "api-bridge --stdio is only supported on Unix; use --api-socket on Windows"
-                );
-            }
+            let _ = cleanup_on_eof;
             if stdio || args.serverless {
                 #[cfg(unix)]
                 if stdio {
