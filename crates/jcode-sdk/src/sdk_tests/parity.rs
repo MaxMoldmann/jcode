@@ -36,6 +36,7 @@ const CAPABILITIES: &[Capability] = &[
     cap("create_session", "createSession"),
     cap("create_session_with_options", "createSession"),
     cap("attach_session", "attachSession"),
+    cap("attach_session_with_shell", "attachSession"),
     cap("fork_session", "forkSession"),
     cap("transfer_session", "transferSession"),
     cap("detach_session", "detachSession"),
@@ -74,6 +75,7 @@ const CAPABILITIES: &[Capability] = &[
     cap("compact", "compact"),
     cap("rename_session", "renameSession"),
     cap("set_session_env", "setSessionEnv"),
+    cap("set_session_shell", "setSessionShell"),
     cap("set_session_saved", "setSessionSaved"),
     cap("applet_action", "appletAction"),
     cap("close_applet", "closeApplet"),
@@ -218,6 +220,7 @@ fn rust_client_source() -> String {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     [
         "client.rs",
+        "client/session_shell.rs",
         "local_bridge.rs",
         "client/run.rs",
         "client/session_tools.rs",

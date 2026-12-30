@@ -900,7 +900,7 @@ impl Request {
             Request::SetFeature { id, .. } => *id,
             Request::SetCompactionMode { id, .. } => *id,
             Request::RenameSession { id, .. } => *id,
-            Request::SetSessionEnv { id, .. } => *id,
+            Request::SetSessionEnv { id, .. } | Request::SetSessionShell { id, .. } => *id,
             Request::SetSessionSaved { id, .. } => *id,
             Request::PersistSession { id } => *id,
             Request::Split { id } => *id,

@@ -150,20 +150,39 @@ fn encode_payload(frame: &Frame, out: &mut Vec<u8>) -> Result<Tag> {
             tool_call_id,
             working_dir,
             bash_terminal_v1,
+            shell,
         } => {
             out.extend_from_slice(&id.to_be_bytes());
-            serde_json::to_writer(
-                out,
-                &(
-                    name,
-                    input,
-                    session_id,
-                    message_id,
-                    tool_call_id,
-                    working_dir,
-                    bash_terminal_v1,
-                ),
-            )?;
+            // The shell is the newest tuple element. A socket whose other end
+            // predates it still expects the seven-element tuple, so a call
+            // without a shell stays byte-identical to the old shape.
+            match shell {
+                Some(shell) => serde_json::to_writer(
+                    out,
+                    &(
+                        name,
+                        input,
+                        session_id,
+                        message_id,
+                        tool_call_id,
+                        working_dir,
+                        bash_terminal_v1,
+                        shell,
+                    ),
+                )?,
+                None => serde_json::to_writer(
+                    out,
+                    &(
+                        name,
+                        input,
+                        session_id,
+                        message_id,
+                        tool_call_id,
+                        working_dir,
+                        bash_terminal_v1,
+                    ),
+                )?,
+            };
             Tag::Call
         }
         Frame::Result {
@@ -269,10 +288,12 @@ async fn decode_payload<R: AsyncRead + Unpin>(
             data: text(reader, len).await?,
         },
         Tag::Call => {
-            let (name, input, session_id, message_id, tool_call_id, working_dir, bash_terminal_v1) =
-                json(&bytes(reader, len).await?)?;
-            Frame::Call {
-                id,
+            let payload = bytes(reader, len).await?;
+            // The eight-element shape is tried first: a seven-element tuple
+            // would silently drop a shell if it were decoded into the shorter
+            // shape, so only a peer that was never told about the element
+            // reaches the fallback.
+            if let Ok((
                 name,
                 input,
                 session_id,
@@ -280,6 +301,41 @@ async fn decode_payload<R: AsyncRead + Unpin>(
                 tool_call_id,
                 working_dir,
                 bash_terminal_v1,
+                shell,
+            )) = json(&payload)
+            {
+                Frame::Call {
+                    id,
+                    name,
+                    input,
+                    session_id,
+                    message_id,
+                    tool_call_id,
+                    working_dir,
+                    bash_terminal_v1,
+                    shell,
+                }
+            } else {
+                let (
+                    name,
+                    input,
+                    session_id,
+                    message_id,
+                    tool_call_id,
+                    working_dir,
+                    bash_terminal_v1,
+                ) = json(&payload)?;
+                Frame::Call {
+                    id,
+                    name,
+                    input,
+                    session_id,
+                    message_id,
+                    tool_call_id,
+                    working_dir,
+                    bash_terminal_v1,
+                    shell: None,
+                }
             }
         }
         Tag::Result | Tag::Error | Tag::Receipt => {

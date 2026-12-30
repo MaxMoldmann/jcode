@@ -604,7 +604,7 @@ fn send_system_reminder_is_hidden_and_does_not_wait_for_acceptance() {
 #[test]
 fn side_panel_events_hydrate_before_attach_and_route_only_to_matching_session() {
     let client = fake_harness(|frame, writer| {
-        if let ApiRequest::AttachSession { session_id } = &frame.request {
+        if let ApiRequest::AttachSession { session_id, .. } = &frame.request {
             for sid in ["other", session_id.as_str()] {
                 push(
                     ApiEvent::SidePanelState {
@@ -1123,6 +1123,9 @@ fn tool_names_arrive_before_any_arguments_and_interleaved_inputs_keep_call_ids()
         );
     }
 }
+
+#[path = "client_behavior/session_shell.rs"]
+mod session_shell;
 
 #[path = "client_behavior/additional_tests.rs"]
 mod additional_the_handshake_reports_the_server_and_its_capabilities;

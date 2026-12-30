@@ -554,22 +554,34 @@ fn split_and_transfer_inherit_independent_ephemeral_environment() {
     let _guard = crate::storage::lock_test_env();
     let _home = SplitTestHome::new();
     let mut parent = crate::session::Session::create(None, None);
-    parent.save().unwrap();
+    parent.save_prepared().unwrap();
     let original = HashMap::from([("LIFECYCLE_SECRET".into(), "private-test-value".into())]);
-    crate::session_env::set_session_env(&parent.id, original.clone()).unwrap();
+    let original_shell = crate::session_env::SessionShell {
+        env: original.clone(),
+        path: vec!["/opt/lifecycle/bin".into()],
+    };
+    crate::session_env::set_session_shell(&parent.id, original_shell.clone()).unwrap();
     let (split_id, _) = clone_split_session(&parent.id, Some(&parent)).unwrap();
+    let (fork_id, _) = fork_session(&parent.id, None).unwrap();
     let (transfer_id, _) = create_transfer_child_session(&parent.id, &parent, None).unwrap();
-    crate::session_env::set_session_env(&parent.id, HashMap::new()).unwrap();
-    for child_id in [&split_id, &transfer_id] {
-        assert_eq!(crate::session_env::session_env(child_id), original);
+    let parent_next = crate::session_env::SessionShell {
+        env: HashMap::from([("LIFECYCLE_SECRET".into(), "parent-next".into())]),
+        path: vec!["/opt/parent-next/bin".into()],
+    };
+    crate::session_env::set_session_shell(&parent.id, parent_next.clone()).unwrap();
+    for child_id in [&split_id, &fork_id, &transfer_id] {
+        assert_eq!(crate::session_env::session_shell(child_id), original_shell);
+        assert_ne!(crate::session_env::session_shell(child_id), parent_next);
         let persisted =
             std::fs::read_to_string(crate::session::session_path(child_id).unwrap()).unwrap();
         assert!(!persisted.contains("LIFECYCLE_SECRET"));
         assert!(!persisted.contains("private-test-value"));
+        assert!(!persisted.contains("/opt/lifecycle/bin"));
         crate::session_env::remove_session_env(child_id);
         let _loaded = crate::session::Session::load(child_id).unwrap();
-        assert!(crate::session_env::session_env(child_id).is_empty());
+        assert!(crate::session_env::session_shell(child_id).is_empty());
     }
+    crate::session_env::remove_session_env(&parent.id);
 }
 
 #[tokio::test]

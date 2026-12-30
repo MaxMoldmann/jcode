@@ -16,38 +16,80 @@ deletion. Plain `--stdio` does not request this cleanup. Explicit attachment,
 detach, fork, transfer, or a switch of session relinquishes cleanup ownership.
 This option does not reclaim an already lost daemon connection or kill a daemon.
 
-## Session subprocess environment
+## Session subprocess environment and shell
 
-Clients can replace the current session's subprocess environment overrides using
-`SetSessionEnv` (or the SDK's `setSessionEnv` / `set_session_env` helper). The map
-replaces, rather than merges with, previous overrides. An empty map clears it.
-Keys must be nonempty and contain neither `=` nor NUL, values cannot contain NUL,
-and `JCODE_*` keys are reserved (case-insensitively).
+Each session can have its own memory-only shell beside its working directory:
+an environment overlay map and an ordered list of `PATH` entries. Clients supply
+the shell when creating or attaching a session (`Subscribe` with `shell`, the
+harness API `create_session` / `attach_session` `shell` field, and the Rust and
+TypeScript SDK `CreateSessionOptions.shell` / `attachSession` options) and can
+replace the active shell with `SetSessionShell` (or the SDK's `setSessionShell`
+/ `set_session_shell` helper).
 
-These overrides apply to session-owned Bash subprocess launches, including queued
-background launches. Each accepted job keeps its own snapshot. Updating or
-clearing a session's map does not alter already accepted jobs or running
-processes. Overrides do not mutate the daemon's process environment. They are
-not a general override of provider authentication/configuration, shared MCP
-servers, or unrelated daemon services.
+Environment keys must be nonempty and contain neither `=` nor NUL; values
+cannot contain NUL; `JCODE_*` keys are reserved case-insensitively. Explicit
+`path` entries must be absolute directories containing neither NUL nor the PATH
+separator. Invalid shell or environment updates are rejected without echoing
+keys, values, or paths, and leave the previous shell active. When a shell is
+emptied or cleared, the entry is removed.
 
-Forks, transfers, and swarm children receive independent copies of their parent's
-current overrides. Subsequent parent updates do not update existing children.
-Clearing conversation history carries overrides to the replacement session ID.
-Attaching an existing session uses that target's overrides, never the temporary
-connecting session's map.
-Session teardown removes the live registry entry, not environment copies already
-held by running jobs. Independent sessions do not receive another session's map.
+The existing `SetSessionEnv` (SDK `setSessionEnv` / `set_session_env`) remains
+supported as an environment-only replacement. It preserves any bound path list
+and clears the entry when both parts are empty; an empty map clears the
+environment overlay. `SetSessionEnv` still replaces, rather than merges with,
+previous overrides.
 
-**Overrides are ephemeral and are explicitly lost on daemon restart or reload.**
-They are not saved in session JSON, journals, reload recovery, or conversation
-history. Loading a saved session does not restore them. Clients must reapply
-overrides before submitting resumed work, including after reconnecting to a
-restarted daemon. Automatic recovery may run without them: this feature adds no
+## Session shell launch coverage and lifecycle
+
+The shell's environment is layered over the daemon environment for each child
+command, and the ordered path entries are prepended ahead of any session `PATH`
+value, or the daemon `PATH` when the session has no `PATH` override. Session
+commands run in the session's existing working directory; the shell does not
+change `working_dir`. The overlay never mutates the daemon's process environment
+or the process-wide environment overlay.
+
+Each accepted command takes an owned snapshot of the session shell at launch.
+Updates and clears affect only later launches and never alter already accepted
+jobs or running processes. Snapshots apply on every session-owned command path:
+
+- foreground Bash commands;
+- queued background Bash commands, including commands promoted to background
+  after their foreground timeout;
+- detached/reload-persistable Bash shells, whose login profile runs before the
+  command. The wrapper re-exports the session environment overrides and
+  effective session `PATH` after the login profile so profile assignments do
+  not erase them;
+- per-session execution worker processes (`JCODE_EXEC_WORKER`) at spawn, and
+  routed worker calls. Shared pooled workers do not have their process
+  environment mutated per session: each call frame carries its session's shell
+  snapshot, so two sessions sharing a worker keep their own keys and paths;
+- session-owned tool HTTP proxy selection, as described under Session tool
+  HTTP proxies below.
+
+Forks, transfers, swarm children, and clear replacements receive independent
+copies of their parent's current shell. Subsequent parent updates do not change
+existing children. Attaching or resuming an existing session uses that target's
+shell, never the connecting session's shell. A resumed or attached session must
+re-supply its shell when the client expects one; omitting `shell` leaves a live
+target's shell unchanged and starts a session with no shell after a daemon
+restart. Session teardown removes the live registry entry, not snapshots already
+held by accepted jobs. Independent sessions do not receive another session's
+shell.
+
+**Session shells are ephemeral and are explicitly lost on daemon restart or
+reload.** Values are not saved in session JSON, journals, reload recovery, or
+conversation history, and loading a saved session does not restore them. Debug
+output redacts the shell as a whole; shell values are not logged, included in
+error messages, or exposed through system prompts or `debug_context`. Clients
+must reapply the shell before submitting resumed work after reconnecting to a
+restarted daemon. Automatic recovery may run without it: this feature adds no
 fail-closed recovery barrier and must not be treated as one.
 
-This is environment isolation, not a security sandbox or secret-redaction system.
-The registry does not intentionally log or persist values, but a command can print
+Hooks, shared MCP servers, provider authentication and model selection,
+telemetry, catalogs, browser/computer services, and daemon updates remain
+daemon-scoped and are not overridden per session by the shell. This is
+environment isolation, not a security sandbox or secret-redaction system. The
+registry does not intentionally log or persist values, but a command can print
 its environment into tool output, write it to disk, or transmit it elsewhere.
 Subprocesses inherit ordinary daemon environment variables unless overridden,
 and OS process inspection or another program running as the same user may expose
@@ -55,10 +97,11 @@ secrets. Only supply credentials to trusted commands and trusted child agents.
 
 ## Session tool HTTP proxies
 
-`SetSessionEnv` also controls proxy routing for session-owned `webfetch` and all
-local `websearch` engines: DuckDuckGo, Bing (HTML and API), SearXNG, custom HTTP
-backends, and Kagi. This does not change API-key or endpoint resolution, which
-still uses the existing tool configuration and daemon environment.
+`SetSessionEnv` and the environment map of a session shell both control proxy
+routing for session-owned `webfetch` and all local `websearch` engines:
+DuckDuckGo, Bing (HTML and API), SearXNG, custom HTTP backends, and Kagi. This
+does not change API-key or endpoint resolution, which still uses the existing
+tool configuration and daemon environment.
 
 Recognized keys are `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, and `NO_PROXY`, plus
 their lowercase aliases. Each exact key resolves from the session first, then
@@ -71,9 +114,9 @@ reqwest's host/domain/IP/CIDR/wildcard matching. Setting only `NO_PROXY` preserv
 the inherited proxies for other hosts. As in the current reqwest system matcher,
 CGI mode (`REQUEST_METHOD` present) disables proxy routing.
 
-No proxy keys, or clearing the session map, restores the original daemon-client
-behavior. Otherwise each tool invocation selects immutable effective proxy
-settings before making requests. Updates affect only new invocations, not an
+No proxy keys, or clearing the session environment, restores the original
+daemon-client behavior. Otherwise each tool invocation selects immutable
+effective proxy settings before making requests. Updates affect only new invocations, not an
 in-flight response, redirects, or a search invocation's fallback engines. The
 existing user agents, connection/pool settings, fetch timeout overrides, and
 custom/Kagi redirect and timeout policies are preserved. Invalid proxy settings
@@ -90,7 +133,7 @@ Replacement, inheritance, clearing, and session teardown remove cached clients
 whose effective configuration is no longer referenced by any live session.
 In-flight client clones survive eviction and cleanup. Proxy cache debug output
 and transport errors do not expose proxy credentials or retain unsafe error
-source chains. The ephemeral environment registry is still not a sandbox.
+source chains. The ephemeral shell registry is still not a sandbox.
 
 Provider/model requests (including provider-native web search) and daemon-internal
 updates, telemetry, usage, authentication refresh, and catalogs remain on daemon

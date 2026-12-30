@@ -89,6 +89,7 @@ fn bash_call(session: &str, id: u64) -> Frame {
         message_id: "m".into(),
         tool_call_id: "t".into(),
         working_dir: None,
+        shell: None,
     }
 }
 
@@ -408,6 +409,7 @@ async fn broken_write_preserves_only_complete_same_socket_receipts() {
                 message_id: "m".into(),
                 tool_call_id: "t".into(),
                 working_dir: None,
+                shell: None,
             })
             .unwrap()
     };
@@ -479,6 +481,7 @@ async fn completed_worker_request_id_cannot_be_reused_for_another_write() {
         message_id: "m".into(),
         tool_call_id: "t".into(),
         working_dir: Some(dir.path().to_owned()),
+        shell: None,
     };
     send(&mut peer, write("first")).await;
     assert!(matches!(

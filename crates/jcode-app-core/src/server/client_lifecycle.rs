@@ -76,6 +76,10 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{Mutex, RwLock, broadcast, mpsc};
 
 use super::SessionAgents;
+use super::session_shell_control::{
+    bind_parsed_shell, decode_error_message, reject_invalid_shell, replace_live_session_env_event,
+    replace_live_session_shell_event, validate_subscribe_request_shell,
+};
 type ChannelSubscriptions = Arc<RwLock<HashMap<String, HashMap<String, HashSet<String>>>>>;
 const RELOAD_STARTING_GUARD_MAX_AGE: Duration = Duration::from_secs(30);
 const REQUEST_HANDLER_STALL_THRESHOLDS_MS: [u64; 3] = [2_000, 10_000, 60_000];
@@ -260,7 +264,7 @@ pub(super) async fn handle_client(
                     &writer,
                     &ServerEvent::Error {
                         id: 0,
-                        message: format!("Invalid request: {}", error),
+                        message: decode_error_message(&line, &error),
                         retry_after_secs: None,
                     },
                 )
@@ -287,7 +291,9 @@ pub(super) async fn handle_client(
         match resolve_target_subscribe_working_dir(&mut initial_request, &sessions, &swarm_members)
             .await
             .and_then(|()| initial_subscribe_working_dir(&initial_request))
-        {
+            .and_then(|working_dir| {
+                validate_subscribe_request_shell(&initial_request).map(|()| working_dir)
+            }) {
             Ok(working_dir) => working_dir,
             Err(message) => {
                 write_direct_event(
@@ -688,7 +694,7 @@ pub(super) async fn handle_client(
                 Err(e) => {
                     let event = ServerEvent::Error {
                         id: 0,
-                        message: format!("Invalid request: {}", e),
+                        message: decode_error_message(&line, &e),
                         retry_after_secs: None,
                     };
                     let json = encode_event(&event);
@@ -1555,6 +1561,7 @@ pub(super) async fn handle_client(
                 continue_on_disconnect: requested_continuation,
                 terminal_env,
                 client_name: _,
+                shell,
             } => {
                 if relay_handoff.is_some() && !is_initial_request {
                     let _ = client_event_tx.send(ServerEvent::Error {
@@ -1574,6 +1581,9 @@ pub(super) async fn handle_client(
                         message,
                         retry_after_secs: None,
                     });
+                    continue;
+                }
+                if reject_invalid_shell(&client_event_tx, id, shell.as_ref()) {
                     continue;
                 }
                 if let Err(error) = apply_creation_overrides(&agent, provisional_session, target_session_id.as_deref(), tool_allowlist, system_prompt.as_deref()).await {
@@ -1659,6 +1669,7 @@ pub(super) async fn handle_client(
                                 &swarm_event_tx,
                                 supports_pdf_panels,
                                 supports_turn_identity,
+                                shell.clone(),
                             ),
                         )
                         .await?;
@@ -1711,6 +1722,9 @@ pub(super) async fn handle_client(
                         if provisional_session {
                             agent.lock().await.activate_concurrency_tracking();
                         }
+                        if bind_parsed_shell(&client_event_tx, id, &client_session_id, shell.clone()) {
+                            continue;
+                        }
                         handle_subscribe(
                             id,
                             subscribe_working_dir,
@@ -1752,6 +1766,9 @@ pub(super) async fn handle_client(
                             }).await?;
                             break;
                         }
+                    }
+                    if bind_parsed_shell(&client_event_tx, id, &client_session_id, shell.clone()) {
+                        continue;
                     }
                     handle_subscribe(
                         id,
@@ -1910,7 +1927,11 @@ pub(super) async fn handle_client(
                 client_has_local_history,
                 allow_session_takeover,
                 client_name: _,
+                shell,
             } => {
+                if reject_invalid_shell(&client_event_tx, id, shell.as_ref()) {
+                    continue;
+                }
                 let pre_resume_session_id = client_session_id.clone();
                 let resume_working_dir = {
                     let agent_guard = agent.lock().await;
@@ -1963,6 +1984,7 @@ pub(super) async fn handle_client(
                         &swarm_event_tx,
                         supports_pdf_panels,
                         supports_turn_identity,
+                        shell,
                     ),
                 )
                 .await?;
@@ -2127,15 +2149,16 @@ pub(super) async fn handle_client(
             }
 
             Request::SetSessionEnv { id, env } => {
-                let result = super::set_live_session_env(&sessions, &client_session_id, env).await;
-                let _ = client_event_tx.send(match result {
-                    Ok(()) => ServerEvent::Done { id },
-                    Err(_) => ServerEvent::Error {
-                        id,
-                        message: "Invalid session environment".to_string(),
-                        retry_after_secs: None,
-                    },
-                });
+                let event =
+                    replace_live_session_env_event(&sessions, &client_session_id, id, env).await;
+                let _ = client_event_tx.send(event);
+            }
+
+            Request::SetSessionShell { id, shell } => {
+                let event =
+                    replace_live_session_shell_event(&sessions, &client_session_id, id, shell)
+                        .await;
+                drop(client_event_tx.send(event));
             }
 
             Request::SetSessionSaved { id, saved, label } => {
@@ -3495,70 +3518,15 @@ use client_processing::{
     start_processing_message, try_available_models_snapshot,
 };
 
+pub(crate) use client_processing::{
+    process_reserved_message_streaming_mpsc, process_reserved_message_with_role,
+};
+
 #[cfg(test)]
 #[path = "client_stream_test.rs"]
 mod stream_test;
 #[cfg(test)]
 pub(super) use stream_test::process_message_streaming_mpsc;
-
-/// Execute only with this runtime's non-cloneable turn reservation.
-pub(super) async fn process_reserved_message_streaming_mpsc(
-    agent: &mut Agent,
-    lease: &crate::agent::TurnLease,
-    content: &str,
-    images: Vec<(String, String)>,
-    system_reminder: Option<String>,
-    event_tx: mpsc::UnboundedSender<ServerEvent>,
-) -> Result<()> {
-    process_reserved_message_with_role(
-        agent,
-        lease,
-        content,
-        images,
-        system_reminder,
-        event_tx,
-        None,
-    )
-    .await
-}
-
-pub(super) async fn process_reserved_message_with_role(
-    agent: &mut Agent,
-    lease: &crate::agent::TurnLease,
-    content: &str,
-    images: Vec<(String, String)>,
-    system_reminder: Option<String>,
-    event_tx: mpsc::UnboundedSender<ServerEvent>,
-    display_role: Option<crate::session::StoredDisplayRole>,
-) -> Result<()> {
-    agent.validate_server_turn(lease)?;
-    let session_id = agent.session_id().to_string();
-    let result = agent
-        .run_reserved_streaming_mpsc(
-            lease,
-            content,
-            images,
-            system_reminder,
-            event_tx,
-            display_role,
-        )
-        .await;
-    if result.is_ok() {
-        crate::runtime_memory_log::emit_event(
-            crate::runtime_memory_log::RuntimeMemoryLogEvent::new(
-                "turn_completed",
-                "message_turn_finished",
-            )
-            .with_session_id(session_id)
-            .force_attribution(),
-        );
-        crate::process_memory::release_retained_heap_debounced(
-            "server_turn_completed",
-            std::time::Duration::from_secs(30),
-        );
-    }
-    result
-}
 
 #[cfg(test)]
 #[path = "client_lifecycle_tests.rs"]

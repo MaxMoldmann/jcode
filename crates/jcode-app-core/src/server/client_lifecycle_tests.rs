@@ -320,6 +320,7 @@ fn subscribe_request(working_dir: Option<&str>) -> Request {
         continue_on_disconnect: false,
         terminal_env: Vec::new(),
         client_name: None,
+        shell: None,
     }
 }
 
@@ -1470,6 +1471,9 @@ mod soft_interrupt_dispatch;
 
 #[path = "client_lifecycle_socket_tests.rs"]
 mod socket_workflows;
+
+#[path = "client_lifecycle_shell_tests.rs"]
+mod shell_workflows;
 
 #[path = "client_lifecycle_tests/system_prompt.rs"]
 mod system_prompt;

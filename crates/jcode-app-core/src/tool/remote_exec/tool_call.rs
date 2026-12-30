@@ -132,12 +132,15 @@ async fn execute_background(
     }
     let mut legacy = false;
     let mut user_ack = None;
+    // Snapshot the shell before any await: a live update after the handoff
+    // must not change a command that has already been launched.
+    let shell = crate::session_env::session_shell(&ctx.session_id);
     let handle = if scoped {
         let watch = legacy_bash::Watch::permitted(registry, &ctx.session_id);
         // Never report a background task, or let it follow a later binding,
         // if there was no worker when the model actually requested Bash.
         let request = admit(
-            submit_with_budget("bash", input, ctx, terminal_ms),
+            submit_with_budget("bash", input, ctx, terminal_ms, shell),
             start_by,
         )
         .await?;
@@ -169,7 +172,7 @@ async fn execute_background(
         tokio::spawn(receipt)
     } else {
         let task_ctx = ctx.clone();
-        tokio::spawn(async move { call("bash", input, &task_ctx, None).await })
+        tokio::spawn(async move { call_with_shell("bash", input, &task_ctx, None, shell).await })
     };
     let info = crate::background::global()
         .adopt_with_options(
@@ -236,6 +239,19 @@ async fn call(
     start_by: Option<tokio::time::Instant>,
 ) -> Result<ToolOutput> {
     let request = admit(submit_call(name, input, ctx), start_by).await?;
+    receive_call(request, &ctx.session_id).await
+}
+
+/// Submit under a shell snapshot captured by the caller, for a call that
+/// outlives the moment it was requested.
+async fn call_with_shell(
+    name: &str,
+    input: Value,
+    ctx: &ToolContext,
+    start_by: Option<tokio::time::Instant>,
+    shell: crate::session_env::SessionShell,
+) -> Result<ToolOutput> {
+    let request = admit(submit_with_budget(name, input, ctx, None, shell), start_by).await?;
     receive_call(request, &ctx.session_id).await
 }
 

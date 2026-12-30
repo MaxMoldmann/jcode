@@ -18,7 +18,13 @@ async fn exercise_clear_session(shared_source: bool) -> Result<()> {
 
     let old_session_id = "session_before_clear";
     let session_env = HashMap::from([("CLEAR_SESSION_SECRET".into(), "test-only".into())]);
-    crate::session_env::set_session_env(old_session_id, session_env.clone())?;
+    crate::session_env::set_session_shell(
+        old_session_id,
+        crate::session_env::SessionShell {
+            env: session_env.clone(),
+            path: vec!["/opt/clear/bin".into()],
+        },
+    )?;
     let provider: Arc<dyn Provider> = Arc::new(MockProvider);
     let registry = Registry::new(provider.clone()).await;
     let agent = Arc::new(Mutex::new(build_test_agent_with_id(
@@ -224,6 +230,12 @@ async fn exercise_clear_session(shared_source: bool) -> Result<()> {
             crate::session_env::session_env(&client_session_id),
             session_env
         );
+        for sid in [old_session_id, client_session_id.as_str()] {
+            assert_eq!(
+                crate::session_env::session_shell(sid).path,
+                vec!["/opt/clear/bin".to_string()]
+            );
+        }
         assert!(old_agent.lock().await.has_concurrency_tracking());
         assert!(old_agent.lock().await.claim_server_turn().is_ok());
         let queues = soft_interrupt_queues.read().await;
@@ -289,7 +301,12 @@ async fn exercise_clear_session(shared_source: bool) -> Result<()> {
         crate::session_env::session_env(&client_session_id),
         session_env
     );
+    assert_eq!(
+        crate::session_env::session_shell(&client_session_id).path,
+        vec!["/opt/clear/bin".to_string()]
+    );
     assert!(crate::session_env::session_env(old_session_id).is_empty());
+    assert!(crate::session_env::session_shell(old_session_id).is_empty());
     crate::session_env::remove_session_env(&client_session_id);
     let members = swarm_members.read().await;
     assert!(members.get(old_session_id).is_none());

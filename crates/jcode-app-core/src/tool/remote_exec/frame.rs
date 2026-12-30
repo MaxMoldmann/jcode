@@ -16,6 +16,10 @@ pub(super) enum Frame {
         /// on a stream offering `bash.terminal.v1`, never the tool input.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         bash_terminal_v1: Option<u64>,
+        /// Session shell snapshot carried with this call so shared workers
+        /// never read another session's values or mutate their own env.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        shell: Option<crate::session_env::SessionShell>,
     },
     Infer {
         id: u64,

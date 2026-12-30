@@ -87,6 +87,7 @@ fn test_protocol_request_roundtrip_randomized_samples() -> Result<()> {
             continue_on_disconnect,
             terminal_env: Vec::new(),
             client_name: None,
+            shell: None,
         };
         let decoded = parse_request_json(&serde_json::to_string(&req)?)?;
         let Request::Subscribe {
@@ -110,6 +111,7 @@ fn test_protocol_request_roundtrip_randomized_samples() -> Result<()> {
             continue_on_disconnect: decoded_continue_on_disconnect,
             terminal_env: _,
             client_name: _,
+            shell: _,
         } = decoded
         else {
             return Err(anyhow!("expected randomized Subscribe"));
@@ -137,6 +139,7 @@ fn test_resume_session_roundtrip_preserves_client_sync_flags() -> Result<()> {
         client_has_local_history: true,
         allow_session_takeover: true,
         client_name: None,
+        shell: None,
     };
     let json = serde_json::to_string(&req)?;
     assert!(json.contains("\"type\":\"resume_session\""));
@@ -148,6 +151,7 @@ fn test_resume_session_roundtrip_preserves_client_sync_flags() -> Result<()> {
         client_has_local_history,
         allow_session_takeover,
         client_name: _,
+        shell: _,
     } = decoded
     else {
         return Err(anyhow!("expected ResumeSession"));

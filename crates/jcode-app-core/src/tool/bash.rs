@@ -687,21 +687,10 @@ fn cloud_command_environment(
 }
 
 #[cfg(unix)]
-fn build_detached_shell_wrapper(command: &str) -> StdCommand {
-    let mut cmd = StdCommand::new("bash");
-    cmd.arg("-lc")
-        .arg(
-            r#"eval "$JCODE_RELOAD_DETACH_COMMAND"; status=$?; printf '\n--- Command finished with exit code: %s ---\n' "$status"; exit "$status""#,
-        )
-        .env("JCODE_RELOAD_DETACH_COMMAND", command)
-        .envs(NON_INTERACTIVE_ENV.iter().copied())
-        .env_remove("SSH_ASKPASS");
-    jcode_env::apply(&mut cmd);
-    if let Some(dir) = tool_scratch_dir() {
-        cmd.env("TMPDIR", &dir).env("JCODE_SCRATCH_DIR", dir);
-    }
-    cmd
-}
+#[path = "bash_detached.rs"]
+mod detached;
+#[cfg(unix)]
+use detached::build_detached_shell_wrapper;
 
 fn format_command_output(mut output: String, exit_code: Option<i32>) -> String {
     if output.len() > MAX_OUTPUT_LEN {
@@ -952,9 +941,10 @@ impl BashTool {
                 .await;
         }
 
+        let shell = crate::session_env::current_shell(&ctx.session_id);
         let mut command = build_shell_command(&params.command);
         command.envs(cloud_command_environment(ctx.working_dir.as_deref())?);
-        command.envs(crate::session_env::session_env(&ctx.session_id));
+        crate::session_env::apply_to_tokio_command(&mut command, &shell);
         command
             .env("JCODE_SESSION_ID", &ctx.session_id)
             .kill_on_drop(true)
@@ -1118,9 +1108,10 @@ impl BashTool {
         let info = manager.reserve_task_info();
         let display_name = summarize_background_command(params.intent.as_deref(), &params.command);
 
-        let mut cmd = build_detached_shell_wrapper(&params.command);
+        let shell = crate::session_env::current_shell(&ctx.session_id);
+        let mut cmd = build_detached_shell_wrapper(&params.command, &shell);
         cmd.envs(cloud_command_environment(ctx.working_dir.as_deref())?);
-        cmd.envs(crate::session_env::session_env(&ctx.session_id));
+        crate::session_env::apply_to_std_command(&mut cmd, &shell);
         cmd.env("JCODE_SESSION_ID", &ctx.session_id);
         let stdout = OpenOptions::new()
             .create(true)
@@ -1243,8 +1234,8 @@ impl BashTool {
         let cloud_environment = cloud_command_environment(working_dir.as_deref())?;
         let session_id_env = ctx.session_id.clone();
         // Capture before handing work to the manager. Its closure can start
-        // after a caller has already replaced or cleared these overrides.
-        let session_environment = crate::session_env::session_env(&ctx.session_id);
+        // after a caller has already replaced or cleared this shell.
+        let session_shell = crate::session_env::current_shell(&ctx.session_id);
         let timeout_ms = background_timeout_ms(params.timeout);
 
         let wake = params.wake;
@@ -1261,7 +1252,7 @@ impl BashTool {
                     tests::wait_for_session_env_launch_gate(&session_id_env).await;
                     let mut cmd = build_shell_command(&command);
                     cmd.envs(cloud_environment);
-                    cmd.envs(session_environment);
+                    crate::session_env::apply_to_tokio_command(&mut cmd, &session_shell);
                     cmd.env("JCODE_SESSION_ID", &session_id_env);
                     if let Some(ref dir) = working_dir {
                         cmd.current_dir(dir);

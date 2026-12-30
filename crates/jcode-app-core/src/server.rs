@@ -21,6 +21,7 @@ mod client_session;
 mod client_state;
 mod model_refresh;
 mod session_connections;
+mod session_shell_control;
 pub(crate) use client_state::provider_oauth_email;
 mod client_writer;
 mod comm_await;
@@ -168,6 +169,19 @@ pub(super) async fn set_live_session_env(
         anyhow::bail!("Session is no longer active");
     }
     crate::session_env::set_session_env(session_id, env)
+}
+
+/// Replace a live session's shell under the same presence lock as env updates.
+pub(super) async fn set_live_session_shell(
+    sessions: &SessionAgents,
+    session_id: &str,
+    shell: crate::session_env::SessionShell,
+) -> anyhow::Result<()> {
+    let sessions = sessions.read().await;
+    if !sessions.contains_key(session_id) {
+        anyhow::bail!("Session is no longer active");
+    }
+    crate::session_env::set_session_shell(session_id, shell)
 }
 
 const SERVER_NAME_ENV: &str = "JCODE_SERVER_NAME";

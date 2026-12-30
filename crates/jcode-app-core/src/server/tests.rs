@@ -119,6 +119,39 @@ async fn session_env_live_updates_cannot_recreate_destroyed_sessions() {
 }
 
 #[tokio::test]
+async fn session_shell_live_updates_cannot_recreate_destroyed_sessions() {
+    let _guard = crate::storage::lock_test_env();
+    let home = tempfile::tempdir().expect("create temporary JCODE_HOME");
+    let _home_guard = ScopedEnvVar::set("JCODE_HOME", home.path());
+    let sid = "session-shell-live-update-cleanup";
+    let agent = test_agent(Arc::new(StreamingMockProvider::default())).await;
+    let sessions = Arc::new(crate::server::session_manager::SessionManager::from_agents(
+        HashMap::from([(sid.to_owned(), agent.clone())]),
+    ));
+    let shell = crate::session_env::SessionShell {
+        env: HashMap::from([("SESSION_SHELL_SECRET".into(), "original".into())]),
+        path: vec!["/opt/session-shell/bin".into()],
+    };
+    super::set_live_session_shell(&sessions, sid, shell.clone())
+        .await
+        .unwrap();
+    assert_eq!(crate::session_env::session_shell(sid), shell);
+    let (update, removed) = tokio::join!(
+        super::set_live_session_shell(&sessions, sid, shell.clone()),
+        remove_session_entry(&sessions, sid),
+    );
+    let _ = update;
+    assert!(Arc::ptr_eq(&removed.unwrap(), &agent));
+    assert!(crate::session_env::session_shell(sid).is_empty());
+    assert!(
+        super::set_live_session_shell(&sessions, sid, shell)
+            .await
+            .is_err()
+    );
+    assert!(crate::session_env::session_shell(sid).is_empty());
+}
+
+#[tokio::test]
 async fn removing_server_session_clears_active_pid_marker() {
     let _guard = crate::storage::lock_test_env();
     let home = tempfile::tempdir().expect("create temporary JCODE_HOME");

@@ -49,6 +49,7 @@ impl Reader for RemoteVideoReader {
             message_id: String::new(),
             tool_call_id: String::new(),
             working_dir: None,
+            shell: None,
         })?;
         // No detached waiters: dropping this future (or missing the deadline)
         // drops the exact transport::Request, sending Cancel to this worker.
