@@ -145,6 +145,90 @@ async fn catalog_failure_preserves_remote_socket_owner_and_next_turn() {
     sdk_socket_cancel_workflow(false, true, true, false, false, true).await;
 }
 
+type SocketConnect = Box<
+    dyn Fn() -> (
+            tokio::task::JoinHandle<Result<()>>,
+            crate::transport::Stream,
+        ) + Send
+        + Sync,
+>;
+
+/// One daemon's shared state, and a way to open real client connections to it.
+struct SocketDaemon {
+    sessions: SessionAgents,
+    swarm_members: Arc<RwLock<HashMap<String, SwarmMember>>>,
+    client_connections: Arc<RwLock<HashMap<String, ClientConnectionInfo>>>,
+    connect: SocketConnect,
+}
+
+fn socket_daemon(provider_template: Arc<dyn Provider>) -> SocketDaemon {
+    let sessions: SessionAgents =
+        Arc::new(crate::server::SessionManager::from_agents(HashMap::new()));
+    let global_session_id = Arc::new(RwLock::new(String::new()));
+    let client_count = Arc::new(RwLock::new(0usize));
+    let client_connections = Arc::new(RwLock::new(HashMap::new()));
+    let swarm_members = Arc::new(RwLock::new(HashMap::new()));
+    let swarms_by_id = Arc::new(RwLock::new(HashMap::new()));
+    let shared_context = Arc::new(RwLock::new(HashMap::new()));
+    let swarm_plans = Arc::new(RwLock::new(HashMap::new()));
+    let swarm_coordinators = Arc::new(RwLock::new(HashMap::new()));
+    let file_touch = FileTouchService::new();
+    let channel_subscriptions = Arc::new(RwLock::new(HashMap::new()));
+    let channel_subscriptions_by_session = Arc::new(RwLock::new(HashMap::new()));
+    let client_debug_state = Arc::new(RwLock::new(ClientDebugState::default()));
+    let (_debug_response_tx, _) = broadcast::channel(8);
+    let event_history = Arc::new(RwLock::new(std::collections::VecDeque::new()));
+    let event_counter = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let (swarm_event_tx, _) = broadcast::channel(8);
+    let global_is_processing = Arc::new(RwLock::new(false));
+    let shutdown_signals = Arc::new(RwLock::new(HashMap::new()));
+    let soft_interrupt_queues: SessionInterruptQueues = Arc::new(RwLock::new(HashMap::new()));
+    let mcp_pool = Arc::new(crate::mcp::SharedMcpPool::from_default_config());
+
+    let connections = Arc::clone(&client_connections);
+    let sessions_for_connect = Arc::clone(&sessions);
+    let members = Arc::clone(&swarm_members);
+    let connect = move || {
+        let (server_stream, client_stream) = crate::transport::Stream::pair().expect("socket pair");
+        let server_task = tokio::spawn(handle_client(
+            server_stream,
+            Arc::clone(&sessions_for_connect),
+            provider_template.clone(),
+            global_is_processing.clone(),
+            global_session_id.clone(),
+            client_count.clone(),
+            Arc::clone(&connections),
+            members.clone(),
+            swarms_by_id.clone(),
+            shared_context.clone(),
+            swarm_plans.clone(),
+            swarm_coordinators.clone(),
+            file_touch.clone(),
+            channel_subscriptions.clone(),
+            channel_subscriptions_by_session.clone(),
+            client_debug_state.clone(),
+            _debug_response_tx.clone(),
+            event_history.clone(),
+            event_counter.clone(),
+            swarm_event_tx.clone(),
+            "jcode-test".to_string(),
+            "🧪".to_string(),
+            mcp_pool.clone(),
+            shutdown_signals.clone(),
+            soft_interrupt_queues.clone(),
+            AwaitMembersRuntime::default(),
+            SwarmMutationRuntime::default(),
+        ));
+        (server_task, client_stream)
+    };
+    SocketDaemon {
+        sessions,
+        swarm_members,
+        client_connections,
+        connect: Box::new(connect),
+    }
+}
+
 async fn sdk_socket_workflow(response_only: bool, terminal_race: bool, identity_capability: bool) {
     sdk_socket_cancel_workflow(
         response_only,
@@ -174,62 +258,9 @@ async fn sdk_socket_cancel_workflow(
         Arc::new(SdkCallbackProvider::default())
     };
 
-    let sessions: SessionAgents =
-        Arc::new(crate::server::SessionManager::from_agents(HashMap::new()));
-    let global_session_id = Arc::new(RwLock::new(String::new()));
-    let client_count = Arc::new(RwLock::new(0usize));
-    let client_connections = Arc::new(RwLock::new(HashMap::new()));
-    let swarm_members = Arc::new(RwLock::new(HashMap::new()));
-    let swarms_by_id = Arc::new(RwLock::new(HashMap::new()));
-    let shared_context = Arc::new(RwLock::new(HashMap::new()));
-    let swarm_plans = Arc::new(RwLock::new(HashMap::new()));
-    let swarm_coordinators = Arc::new(RwLock::new(HashMap::new()));
-    let file_touch = FileTouchService::new();
-    let channel_subscriptions = Arc::new(RwLock::new(HashMap::new()));
-    let channel_subscriptions_by_session = Arc::new(RwLock::new(HashMap::new()));
-    let client_debug_state = Arc::new(RwLock::new(ClientDebugState::default()));
-    let (_debug_response_tx, _) = broadcast::channel(8);
-    let event_history = Arc::new(RwLock::new(std::collections::VecDeque::new()));
-    let event_counter = Arc::new(std::sync::atomic::AtomicU64::new(0));
-    let (swarm_event_tx, _) = broadcast::channel(8);
-    let global_is_processing = Arc::new(RwLock::new(false));
-    let shutdown_signals = Arc::new(RwLock::new(HashMap::new()));
-    let soft_interrupt_queues: SessionInterruptQueues = Arc::new(RwLock::new(HashMap::new()));
-    let mcp_pool = Arc::new(crate::mcp::SharedMcpPool::from_default_config());
-
-    let connect = || {
-        let (server_stream, client_stream) = crate::transport::Stream::pair().expect("socket pair");
-        let server_task = tokio::spawn(handle_client(
-            server_stream,
-            Arc::clone(&sessions),
-            provider_template.clone(),
-            global_is_processing.clone(),
-            global_session_id.clone(),
-            client_count.clone(),
-            Arc::clone(&client_connections),
-            swarm_members.clone(),
-            swarms_by_id.clone(),
-            shared_context.clone(),
-            swarm_plans.clone(),
-            swarm_coordinators.clone(),
-            file_touch.clone(),
-            channel_subscriptions.clone(),
-            channel_subscriptions_by_session.clone(),
-            client_debug_state.clone(),
-            _debug_response_tx.clone(),
-            event_history.clone(),
-            event_counter.clone(),
-            swarm_event_tx.clone(),
-            "jcode-test".to_string(),
-            "🧪".to_string(),
-            mcp_pool.clone(),
-            shutdown_signals.clone(),
-            soft_interrupt_queues.clone(),
-            AwaitMembersRuntime::default(),
-            SwarmMutationRuntime::default(),
-        ));
-        (server_task, client_stream)
-    };
+    let daemon = socket_daemon(provider_template.clone());
+    let (sessions, client_connections) = (daemon.sessions, daemon.client_connections);
+    let connect = daemon.connect;
     let (server_task, client_stream) = connect();
 
     let (client_reader, mut client_writer) = client_stream.into_split();
@@ -953,4 +984,73 @@ async fn sdk_socket_cancel_workflow(
         .unwrap()
         .unwrap()
         .unwrap();
+}
+
+// The daemon's footprint stays bounded over a long day: a client that stops
+// reading (a wedged api-bridge, say) must lose its connection, or every swarm
+// broadcast queues for it until the daemon exits.
+#[tokio::test]
+async fn client_that_stops_reading_is_disconnected_and_its_queue_dropped() {
+    let _lock = crate::storage::lock_test_env();
+    let home = IsolatedReloadRecoveryEnv::new();
+    let daemon = socket_daemon(Arc::new(TerminalSocketProvider::default()));
+    let (server_task, client_stream) = (daemon.connect)();
+    let (client_reader, mut client_writer) = client_stream.into_split();
+    let mut client_reader = BufReader::new(client_reader);
+    let subscribe = serde_json::json!({"type":"subscribe","id":1,"working_dir":home._home.path()});
+    client_writer
+        .write_all(format!("{subscribe}\n").as_bytes())
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let mut line = String::new();
+            assert!(client_reader.read_line(&mut line).await.unwrap() > 0);
+            if let Ok(ServerEvent::Done { id: 1 }) = serde_json::from_str(&line) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("subscribe completes");
+
+    // The client keeps its socket open and reads nothing from here on. The
+    // broadcast is the status of every member of a large swarm, sent to each one.
+    let events = daemon
+        .swarm_members
+        .read()
+        .await
+        .values()
+        .next()
+        .expect("the subscribed session joined the swarm")
+        .event_tx
+        .clone();
+    let members: Vec<crate::protocol::SwarmMemberStatus> = (0..112)
+        .map(|index| {
+            serde_json::from_value(serde_json::json!({
+                "session_id": format!("session_spider_1798337131565_{index:016x}"),
+                "friendly_name": "spider",
+                "status": "ready",
+            }))
+            .unwrap()
+        })
+        .collect();
+    for _ in 0..64 {
+        events
+            .send(ServerEvent::SwarmStatus {
+                members: members.clone(),
+            })
+            .unwrap();
+    }
+
+    tokio::time::pause();
+    tokio::time::timeout(CLIENT_STALL_LIMIT * 2, server_task)
+        .await
+        .expect("the daemon drops a client that reads nothing")
+        .unwrap()
+        .expect_err("the connection ends as stalled, not as a clean close");
+    assert!(
+        events.is_closed(),
+        "the queued events must be released with the connection"
+    );
 }

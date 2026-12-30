@@ -542,13 +542,30 @@ where
     //    single-threaded.
     let mut api_frame = Vec::new();
     let mut legacy_frame = Vec::new();
+    // Requests the daemon has not taken yet. They are written from the select
+    // loop, never awaited inline: the daemon stops reading while it writes a
+    // large reply, so a bridge that stops reading to finish a large write leaves
+    // both blocked for good, and the daemon queues events for it without limit.
+    let mut to_daemon = Vec::new();
+    let mut to_daemon_sent = 0;
     loop {
         tokio::select! {
             // A busy daemon can keep the legacy socket continuously readable.
             // Prefer client requests so locally answered operations such as
             // list_sessions cannot sit behind an unbounded event broadcast.
             biased;
-            n = read_frame_bytes(&mut reader, &mut api_frame) => {
+            n = legacy_write.write(&to_daemon[to_daemon_sent..]), if !to_daemon.is_empty() => {
+                let n = n?;
+                anyhow::ensure!(n > 0, "daemon connection closed while sending a request");
+                to_daemon_sent += n;
+                if to_daemon_sent == to_daemon.len() {
+                    to_daemon.clear();
+                    to_daemon_sent = 0;
+                    release_large_frame(&mut to_daemon);
+                }
+            }
+            // One request's worth at a time keeps the client's backpressure.
+            n = read_frame_bytes(&mut reader, &mut api_frame), if to_daemon.is_empty() => {
                 let n = match n {
                     Ok(n) => n,
                     // An oversized frame is unrecoverable: the stream is now
@@ -659,7 +676,8 @@ where
                 for out in outbound {
                     match out {
                         translate::Outbound::Legacy(value) => {
-                            write_json_line(&mut legacy_write, &value).await?;
+                            serde_json::to_writer(&mut to_daemon, &value)?;
+                            to_daemon.push(b'\n');
                         }
                         translate::Outbound::Reply(frame) => {
                             write_frame_timed(&mut write_half, &frame, &mut pending, "bridge", named_usage).await?;
@@ -1040,6 +1058,58 @@ mod fragmented_reply_tests {
     use super::*;
     use serde_json::json;
     use tokio::net::UnixListener;
+
+    // The daemon's footprint stays bounded over a long day. An attach hung when
+    // the daemon sent its model catalog while the bridge sent the client's next,
+    // large request: neither read, and the daemon queued events for that
+    // connection for good.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_large_request_cannot_deadlock_against_a_large_daemon_reply() {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            let path = std::env::temp_dir().join(format!("jcode-deadlock-{}.sock", std::process::id()));
+            let listener = UnixListener::bind(&path).unwrap();
+            let (client, bridge) = tokio::io::duplex(4 * 1024 * 1024);
+            let (bridge_read, bridge_write) = tokio::io::split(bridge);
+            let task = tokio::spawn(run_bridge_stream(bridge_read, bridge_write, path.clone()));
+            let (client_read, mut client_write) = tokio::io::split(client);
+            let mut replies = BufReader::new(client_read).lines();
+            write_json_line(&mut client_write, &json!({"v":1,"id":1,"req":"hello","min_version":1,"max_version":1})).await.unwrap();
+            let (daemon, _) = listener.accept().await.unwrap();
+            let (daemon_read, mut daemon_write) = daemon.into_split();
+            let mut daemon_read = BufReader::new(daemon_read);
+            assert_eq!(serde_json::from_str::<Value>(&replies.next_line().await.unwrap().unwrap()).unwrap()["ev"], "hello_ok");
+            write_json_line(&mut client_write, &json!({"v":1,"id":2,"req":"create_session","working_dir":"/work"})).await.unwrap();
+            let mut catalog_id = Value::Null;
+            for _ in 0..3 {
+                let mut line = String::new();
+                daemon_read.read_line(&mut line).await.unwrap();
+                let request: Value = serde_json::from_str(&line).unwrap();
+                if request["type"] == "state" {
+                    write_json_line(&mut daemon_write, &json!({"type":"state","id":request["id"],"session_id":"session_hamster"})).await.unwrap();
+                }
+                if request["type"] == "get_model_catalog" {
+                    catalog_id = request["id"].clone();
+                }
+            }
+            // The incident's sizes: a 254 KB request against a 1 MB catalog.
+            let content = "x".repeat(254 * 1024);
+            write_json_line(&mut client_write, &json!({"v":1,"id":3,"req":"send_message","session_id":"session_hamster","content":content})).await.unwrap();
+            // Like the daemon's request loop: once the next request is arriving,
+            // finish writing the catalog before reading any more of it.
+            assert!(!daemon_read.fill_buf().await.unwrap().is_empty());
+            write_json_line(&mut daemon_write, &json!({"type":"available_models_updated","id":catalog_id,"available_models":["m".repeat(1024 * 1024)]})).await.unwrap();
+            let mut line = String::new();
+            daemon_read.read_line(&mut line).await.unwrap();
+            let message: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(message["type"], "message");
+            assert_eq!(message["content"], content);
+            drop(client_write);
+            drop(replies);
+            // The dropped client may surface as a broken pipe.
+            let _ = task.await.unwrap();
+            std::fs::remove_file(path).unwrap();
+        }).await.expect("the bridge must keep reading the daemon while it sends a request");
+    }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn concurrent_history_replies_survive_api_requests_between_fragments() {
