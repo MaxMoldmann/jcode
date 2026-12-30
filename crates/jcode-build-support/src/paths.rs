@@ -228,6 +228,7 @@ fn selfdev_build_command_for_target_on_platform(
             program: "bash".to_string(),
             args: vec!["-lc".to_string(), command],
             display: display_build_command("scripts/dev_cargo.sh", &specs),
+            env: Vec::new(),
         };
     }
 
@@ -237,6 +238,10 @@ fn selfdev_build_command_for_target_on_platform(
             program: "cargo".to_string(),
             args: cargo_build_args(&specs),
             display: command,
+            // .cargo/config.toml points `rustc-wrapper` at a POSIX shell
+            // script, which native Windows cannot execute (os error 193).
+            // CI and scripts/install.ps1 clear it the same way.
+            env: vec![("CARGO_BUILD_RUSTC_WRAPPER".to_string(), String::new())],
         };
     }
 
@@ -244,6 +249,7 @@ fn selfdev_build_command_for_target_on_platform(
         program: "bash".to_string(),
         args: vec!["-lc".to_string(), command.clone()],
         display: command,
+        env: Vec::new(),
     }
 }
 
@@ -325,6 +331,7 @@ pub fn run_selfdev_build(repo_dir: &Path) -> Result<SelfDevBuildCommand> {
     let build = selfdev_build_command(repo_dir);
     let status = jcode_env::command(&build.program)
         .args(&build.args)
+        .envs(build.env.iter().map(|(key, value)| (key, value)))
         .current_dir(repo_dir)
         .status()?;
 
@@ -719,6 +726,11 @@ mod tests {
             !command.args.iter().any(|arg| arg.contains("dev_cargo.sh")),
             "Windows must not pass a native script path through bash"
         );
+        assert_eq!(
+            command.env,
+            [("CARGO_BUILD_RUSTC_WRAPPER".to_string(), String::new())],
+            "Windows must clear the POSIX rustc wrapper from .cargo/config.toml"
+        );
     }
 
     #[test]
@@ -740,8 +752,9 @@ mod tests {
             command
                 .args
                 .last()
-                .is_some_and(|arg| arg.contains("scripts/dev_cargo.sh"))
+                .is_some_and(|arg| arg.contains("dev_cargo.sh"))
         );
+        assert!(command.env.is_empty());
     }
 
     #[test]
