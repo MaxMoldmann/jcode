@@ -20,14 +20,29 @@ fn inline_worker_environment_is_removed_when_its_scope_ends() {
     let parent = "inline-env-cleanup-parent";
     let child = "inline-env-cleanup-child";
     let env = HashMap::from([("INLINE_WORKER_SECRET".into(), "test-only".into())]);
-    crate::session_env::set_session_env(parent, env.clone()).unwrap();
+    crate::session_env::set_session_shell(
+        parent,
+        crate::session_env::SessionShell {
+            env: env.clone(),
+            path: vec!["/opt/swarm-child/bin".into()],
+        },
+    )
+    .unwrap();
     {
         crate::session_env::inherit_session_env(parent, child);
         let _guard = super::InlineWorkerEnv(child.into());
         assert_eq!(crate::session_env::session_env(child), env);
+        assert_eq!(
+            crate::session_env::session_shell(child).path,
+            vec!["/opt/swarm-child/bin".to_string()]
+        );
     }
     assert!(crate::session_env::session_env(child).is_empty());
     assert_eq!(crate::session_env::session_env(parent), env);
+    assert_eq!(
+        crate::session_env::session_shell(parent).path,
+        vec!["/opt/swarm-child/bin".to_string()]
+    );
     crate::session_env::remove_session_env(parent);
 }
 

@@ -150,11 +150,79 @@ async fn call(
         message_id: "m".into(),
         tool_call_id: format!("call-{id}"),
         working_dir: Some(dir.to_path_buf()),
+        shell: None,
     };
     let line = serde_json::to_string(&frame).unwrap() + "\n";
     to_worker.write_all(line.as_bytes()).await.unwrap();
     let line = from_worker.next_line().await.unwrap().unwrap();
     serde_json::from_str(&line).unwrap()
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn routed_worker_calls_carry_their_own_shell_without_mutating_worker_env() {
+    use crate::session_env::SessionShell;
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let bin_a = tempfile::tempdir().unwrap();
+    let bin_b = tempfile::tempdir().unwrap();
+    for (bin, label) in [(&bin_a, "task-alpha"), (&bin_b, "task-beta")] {
+        let probe = bin.path().join("session-shell-probe");
+        std::fs::write(&probe, format!("#!/bin/sh\necho {label}\n")).unwrap();
+        std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    assert!(std::env::var_os("SESSION_SHELL_WORKER_SECRET").is_none());
+    let shell_a = SessionShell {
+        env: HashMap::from([
+            ("SESSION_SHELL_WORKER_SECRET".into(), "alpha-key".into()),
+            ("GIT_AUTHOR_NAME".into(), "Alice".into()),
+            ("GIT_COMMITTER_NAME".into(), "Alice".into()),
+        ]),
+        path: vec![bin_a.path().to_string_lossy().into_owned()],
+    };
+    let shell_b = SessionShell {
+        env: HashMap::from([
+            ("SESSION_SHELL_WORKER_SECRET".into(), "beta-key".into()),
+            ("GIT_AUTHOR_NAME".into(), "Bob".into()),
+            ("GIT_COMMITTER_NAME".into(), "Bob".into()),
+        ]),
+        path: vec![bin_b.path().to_string_lossy().into_owned()],
+    };
+    let (mut to_worker, worker_in) = tokio::io::duplex(1 << 16);
+    let (worker_out, from_worker) = tokio::io::duplex(1 << 16);
+    let worker = tokio::spawn(run_worker_inner(worker_in, worker_out, false));
+    let mut from_worker = BufReader::new(from_worker).lines();
+    let command = "printf '%s|%s|%s|%s' \"${SESSION_SHELL_WORKER_SECRET-unset}\" \"$(session-shell-probe)\" \"${GIT_AUTHOR_NAME-unset}\" \"$(pwd)\"";
+    for (id, session, shell, expected) in [
+        (1, "worker-shell-a", shell_a, "alpha-key|task-alpha|Alice|"),
+        (2, "worker-shell-b", shell_b, "beta-key|task-beta|Bob|"),
+    ] {
+        let frame = Frame::Call {
+            id,
+            name: "bash".into(),
+            input: serde_json::json!({"command": command}),
+            session_id: session.into(),
+            message_id: "m".into(),
+            tool_call_id: format!("call-{id}"),
+            working_dir: Some(dir.path().to_path_buf()),
+            bash_terminal_v1: None,
+            shell: Some(shell),
+        };
+        let line = serde_json::to_string(&frame).unwrap() + "\n";
+        to_worker.write_all(line.as_bytes()).await.unwrap();
+        let line = from_worker.next_line().await.unwrap().unwrap();
+        let Frame::Result { output, error, .. } = serde_json::from_str(&line).unwrap() else {
+            panic!("expected a result")
+        };
+        assert_eq!(error, None);
+        assert!(output.contains(expected), "{output}");
+        let real = dir.path().canonicalize().unwrap();
+        assert!(output.contains(&*real.to_string_lossy()), "{output}");
+    }
+    assert!(std::env::var_os("SESSION_SHELL_WORKER_SECRET").is_none());
+    drop(to_worker);
+    worker.await.unwrap().unwrap();
 }
 
 /// The worker performs file and shell work in its own directory, and
@@ -325,6 +393,70 @@ async fn worker_probes_env_and_runs_shell_hooks() {
     worker.await.unwrap().unwrap();
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn spawned_dedicated_worker_process_receives_session_shell() {
+    use crate::session_env::{SessionShell, remove_session_env, set_session_shell};
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let bin = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("worker-shell.txt");
+    let script = dir.path().join("worker.sh");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nprintf '%s|%s' \"$TASK_SHELL_KEY\" \"$PATH\" > '{}'\nexec cat\n",
+            marker.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let session = "spawned-worker-shell";
+    let bin_path = bin.path().to_string_lossy().into_owned();
+    set_session_shell(
+        session,
+        SessionShell {
+            env: HashMap::from([
+                ("TASK_SHELL_KEY".into(), "spawned-key".into()),
+                ("PATH".into(), "/usr/bin:/bin".into()),
+            ]),
+            path: vec![bin_path.clone()],
+        },
+    )
+    .unwrap();
+    register_session_worker(
+        session,
+        // The worker command runs through `sh -c`, and the session's temp
+        // folder can contain spaces, so the path is quoted as any command is.
+        format!("'{}'", script.display()),
+        Some(dir.path().to_path_buf()),
+    );
+    let _client = client_for_once(session)
+        .await
+        .expect("spawn dedicated worker");
+    let mut content = None;
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if let Ok(value) = std::fs::read_to_string(&marker) {
+                content = Some(value);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("worker started and wrote marker");
+    let content = content.unwrap();
+    assert!(
+        content.starts_with(&format!("spawned-key|{bin_path}:")),
+        "worker env was: {content}"
+    );
+    assert!(std::env::var_os("TASK_SHELL_KEY").is_none());
+    unregister_session_worker(session).await;
+    remove_session_env(session);
+}
+
 #[tokio::test]
 async fn per_session_worker_registration_isolates_routing() {
     assert!(!has_remote_worker("session-local-only"));
@@ -373,6 +505,7 @@ async fn worker_call_can_be_moved_to_background_by_session_signal() {
         message_id: "m".into(),
         tool_call_id: "call-bg".into(),
         working_dir: Some(dir.path().to_path_buf()),
+        shell: None,
     };
     let line = serde_json::to_string(&frame).unwrap() + "\n";
     to_worker.write_all(line.as_bytes()).await.unwrap();
@@ -447,4 +580,70 @@ fn serverless_every_supported_key_length_reserves_private_dispatch() {
             assert!(policy::scoped(&owner.session_key(&session)));
         }
     }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn attached_worker_stream_routed_bash_receives_session_shell_snapshot() {
+    use crate::session_env::{SessionShell, remove_session_env, set_session_shell};
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let bin = tempfile::tempdir().unwrap();
+    let probe = bin.path().join("session-shell-probe");
+    std::fs::write(&probe, "#!/bin/sh\necho attached-worker\n").unwrap();
+    std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let session = "attached-worker-shell";
+    set_session_shell(
+        session,
+        SessionShell {
+            env: HashMap::from([
+                ("TASK_SHELL_KEY".into(), "attached-key".into()),
+                ("GIT_AUTHOR_NAME".into(), "Attached Author".into()),
+            ]),
+            path: vec![bin.path().to_string_lossy().into_owned()],
+        },
+    )
+    .unwrap();
+    let (to_worker, worker_in) = tokio::io::duplex(1 << 16);
+    let (worker_out, from_worker) = tokio::io::duplex(1 << 16);
+    let worker = tokio::spawn(run_worker_inner(worker_in, worker_out, false));
+    let _disconnect = attach_session_worker_stream(
+        session,
+        from_worker,
+        to_worker,
+        Some(dir.path().to_path_buf()),
+    )
+    .await;
+    let ctx = crate::tool::ToolContext {
+        session_id: session.into(),
+        message_id: "m".into(),
+        tool_call_id: "attached-shell".into(),
+        working_dir: Some(dir.path().to_path_buf()),
+        stdin_request_tx: None,
+        graceful_shutdown_signal: None,
+        execution_mode: crate::tool::ToolExecutionMode::AgentTurn,
+    };
+    let output = execute(
+        "bash",
+        serde_json::json!({
+            "command": "printf '%s|%s|%s|%s' \"${TASK_SHELL_KEY-unset}\" \"$(session-shell-probe)\" \"${GIT_AUTHOR_NAME-unset}\" \"$PWD\""
+        }),
+        &ctx,
+    )
+    .await
+    .unwrap();
+    let real = dir.path().canonicalize().unwrap();
+    assert!(
+        output.output.contains(&format!(
+            "attached-key|attached-worker|Attached Author|{}",
+            real.to_string_lossy()
+        )),
+        "{}",
+        output.output
+    );
+    assert!(std::env::var_os("TASK_SHELL_KEY").is_none());
+    unregister_session_worker(session).await;
+    remove_session_env(session);
+    worker.abort();
 }

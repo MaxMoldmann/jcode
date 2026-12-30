@@ -6,6 +6,7 @@ mod creation_policy;
 mod credentials;
 mod metadata;
 mod preview;
+mod session_shell;
 mod text_frames;
 mod turn_identity;
 #[cfg(test)]
@@ -72,6 +73,7 @@ const REQUIRES_ATTACH: &[&str] = &[
     "compact",
     "rename_session",
     "set_session_env",
+    "set_session_shell",
     "set_session_saved",
     "get_runtime_info",
     "fork_session",
@@ -575,6 +577,12 @@ impl BridgeState {
                 }
             }
             "create_session" | "attach_session" => {
+                let shell = match session_shell::shell_for_subscribe(request) {
+                    Ok(shell) => shell,
+                    Err(message) => {
+                        return Self::error_reply(api_id, ErrorCode::InvalidRequest, message);
+                    }
+                };
                 let ceiling = match self.creation_ceiling(req, request) {
                     Ok(ceiling) => ceiling,
                     Err(message) => {
@@ -626,6 +634,9 @@ impl BridgeState {
                 // prompt when the subscribe says so, and a client that opens
                 // the repo without saying so gets an agent that cannot build
                 // the very app it is running in.
+                if let Some(shell) = shell {
+                    subscribe["shell"] = shell.clone();
+                }
                 if req == "create_session" {
                     if let Some(names) = ceiling {
                         subscribe["tool_allowlist"] = json!(names);
@@ -1299,23 +1310,8 @@ impl BridgeState {
                 }
                 vec![Outbound::Legacy(out)]
             }
-            "set_session_env" => {
-                let valid = request
-                    .get("env")
-                    .and_then(Value::as_object)
-                    .is_some_and(|env| env.values().all(Value::is_string));
-                if !valid {
-                    return Self::error_reply(
-                        api_id,
-                        ErrorCode::InvalidRequest,
-                        "set_session_env requires an env object containing string values",
-                    );
-                }
-                let id = self.legacy_id();
-                self.pending_simple.push((id, api_id, SimpleKind::OkOnDone));
-                vec![Outbound::Legacy(json!({
-                    "type": "set_session_env", "id": id, "env": request["env"].clone()
-                }))]
+            "set_session_env" | "set_session_shell" => {
+                self.session_control_request(api_id, req, request)
             }
             "set_session_saved" => {
                 let id = self.legacy_id();

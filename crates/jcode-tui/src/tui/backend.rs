@@ -481,6 +481,7 @@ impl RemoteConnection {
                 crate::terminal_launch::snapshot_client_terminal_env()
             },
             client_name: conn.mobile_close_client_name().map(str::to_owned),
+            shell: None,
         })
         .await?;
         let subscribe_ms = subscribe_start.elapsed().as_millis();
@@ -978,6 +979,7 @@ impl RemoteConnection {
             client_has_local_history: false,
             allow_session_takeover: false,
             client_name: self.mobile_close_client_name().map(str::to_owned),
+            shell: None,
         };
         self.next_request_id += 1;
         self.send_request(request).await?;

@@ -44,3 +44,39 @@ test("setSessionEnv sends replacement maps and empty clear", async (t) => {
     assert.deepEqual(request.env, env);
   }
 });
+
+test("session shell round-trips on create, attach and set", async (t) => {
+  const requests: any[] = [];
+  const server = await startMockHarness({
+    onRequest(req, send) {
+      requests.push(req);
+      if (req.req === "create_session" || req.req === "attach_session") {
+        send({
+          v: 1,
+          reply_to: req.id,
+          ev: "attached",
+          session: { session_id: "session-1", status: "idle" },
+        });
+      } else {
+        send({ v: 1, reply_to: req.id, ev: "ok" });
+      }
+    },
+  });
+  t.after(() => server.close());
+  const client = await JcodeClient.connect({ socketPath: server.socketPath });
+  t.after(() => client.close());
+  const shell = { env: { TASK_KEY: "private-secret" }, path: ["/opt/task/bin", "/usr/bin"] };
+  await client.createSession({ shell });
+  assert.equal(requests.at(-1).req, "create_session");
+  assert.deepEqual(requests.at(-1).shell, shell);
+  await client.attachSession("session-1", shell);
+  assert.equal(requests.at(-1).req, "attach_session");
+  assert.deepEqual(requests.at(-1).shell, shell);
+  await client.setSessionShell("session-1", shell);
+  assert.equal(requests.at(-1).req, "set_session_shell");
+  assert.equal(requests.at(-1).session_id, "session-1");
+  assert.deepEqual(requests.at(-1).shell, shell);
+  await client.attachSession("session-1");
+  assert.equal(requests.at(-1).req, "attach_session");
+  assert.equal(requests.at(-1).shell, undefined);
+});

@@ -4,10 +4,12 @@ use jcode_message_types::{ContentBlock, Message, Role, SharedContent, ToolCall};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
+mod session_shell;
 mod title;
 pub mod transcript;
 mod transcription;
 mod usage;
+pub use session_shell::SessionShell;
 pub use title::prompt_title;
 pub use transcription::{
     TRANSCRIPTION_CLOSE, TRANSCRIPTION_OPEN, strip_transcription, wrap_transcription,

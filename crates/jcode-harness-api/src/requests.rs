@@ -83,10 +83,18 @@ pub enum ApiRequest {
         tool_allowlist: Option<Vec<String>>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         read_only: bool,
+        /// Ephemeral session shell (environment overlay and ordered PATH).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        shell: Option<jcode_session_types::SessionShell>,
     },
 
     /// Attach to an existing session and subscribe to its event stream.
-    AttachSession { session_id: String },
+    AttachSession {
+        session_id: String,
+        /// Re-supply the ephemeral session shell; omitted leaves any live shell alone.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        shell: Option<jcode_session_types::SessionShell>,
+    },
 
     /// Clone an attached session's transcript into a new, idle session.
     ForkSession { session_id: String },
@@ -304,6 +312,12 @@ pub enum ApiRequest {
         env: std::collections::HashMap<String, String>,
     },
 
+    /// Replace the session's process-local shell (environment and ordered PATH).
+    SetSessionShell {
+        session_id: String,
+        shell: jcode_session_types::SessionShell,
+    },
+
     /// Bookmark (`saved: true`) or unbookmark a session. A non-empty `label`
     /// also becomes the session's title, announced with `SessionRenamed`.
     SetSessionSaved {
@@ -375,15 +389,17 @@ pub enum PermissionDecision {
 
 impl std::fmt::Debug for ApiRequest {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if let Self::SetSessionEnv { session_id, .. } = self {
-            return f
-                .debug_struct("SetSessionEnv")
-                .field("session_id", session_id)
-                .field("env", &"[REDACTED]")
-                .finish();
-        }
         match serde_json::to_value(self) {
-            Ok(value) => std::fmt::Debug::fmt(&value, f),
+            Ok(mut value) => {
+                if let Some(object) = value.as_object_mut() {
+                    for secret in ["shell", "env"] {
+                        if object.contains_key(secret) {
+                            object.insert(secret.to_string(), serde_json::json!("[REDACTED]"));
+                        }
+                    }
+                }
+                std::fmt::Debug::fmt(&value, f)
+            }
             Err(_) => f.write_str("ApiRequest([unavailable])"),
         }
     }
@@ -404,5 +420,46 @@ mod session_env_tests {
         assert_eq!(serde_json::from_value::<ApiRequest>(json).unwrap(), request);
         assert!(!format!("{request:?}").contains("private-secret"));
         assert!(!format!("{request:?}").contains("TOKEN"));
+    }
+
+    #[test]
+    fn session_shell_roundtrips_on_create_attach_and_set_without_debug_secrets() {
+        let shell = jcode_session_types::SessionShell {
+            env: [("TASK_KEY".into(), "private-secret".into())].into(),
+            path: vec!["/private/path".into()],
+        };
+        for request in [
+            ApiRequest::CreateSession {
+                working_dir: Some("/workspace".into()),
+                system_prompt: None,
+                tool_allowlist: None,
+                read_only: false,
+                shell: Some(shell.clone()),
+            },
+            ApiRequest::AttachSession {
+                session_id: "session-1".into(),
+                shell: Some(shell.clone()),
+            },
+            ApiRequest::SetSessionShell {
+                session_id: "session-1".into(),
+                shell: shell.clone(),
+            },
+        ] {
+            let json = serde_json::to_value(&request).unwrap();
+            let decoded: ApiRequest = serde_json::from_value(json).unwrap();
+            assert_eq!(decoded, request);
+            let debug = format!("{decoded:?}");
+            assert!(!debug.contains("private-secret"), "{debug}");
+            assert!(!debug.contains("TASK_KEY"), "{debug}");
+            assert!(!debug.contains("/private/path"), "{debug}");
+        }
+        let legacy: ApiRequest = serde_json::from_value(
+            serde_json::json!({"req": "attach_session", "session_id": "session-1"}),
+        )
+        .unwrap();
+        assert!(matches!(
+            legacy,
+            ApiRequest::AttachSession { shell: None, .. }
+        ));
     }
 }

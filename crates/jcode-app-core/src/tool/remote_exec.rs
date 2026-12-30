@@ -135,6 +135,10 @@ enum Frame {
         /// on a stream offering `bash.terminal.v1`, never the tool input.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         bash_terminal_v1: Option<u64>,
+        /// Session shell snapshot carried with this call so shared workers
+        /// never read another session's values or mutate their own env.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        shell: Option<crate::session_env::SessionShell>,
     },
     Infer {
         id: u64,
@@ -892,13 +896,22 @@ async fn client_for_once(session_id: &str) -> Result<(Arc<Client>, Option<PathBu
             env_hint(session_id)
         );
     }
-    let mut child = jcode_env::tokio_command("sh")
+    let mut worker_command = jcode_env::tokio_command("sh");
+    worker_command
         .arg("-c")
         .arg(&command)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::inherit())
-        .kill_on_drop(true)
+        .kill_on_drop(true);
+    // A dedicated process belongs to one session; a shared pool worker serves
+    // many sessions and must keep its own environment, receiving each shell on
+    // the call frame instead.
+    if pool_key == session_id {
+        let shell = crate::session_env::session_shell(session_id);
+        crate::session_env::apply_to_tokio_command(&mut worker_command, &shell);
+    }
+    let mut child = worker_command
         .spawn()
         .with_context(|| format!("could not start execution worker `{command}`"))?;
     let stdin = child.stdin.take().context("worker has no stdin")?;
@@ -929,7 +942,8 @@ fn worker_foreground(input: &mut Value) {
 }
 
 async fn submit_call(name: &str, input: Value, ctx: &ToolContext) -> Result<transport::Request> {
-    submit_with_budget(name, input, ctx, None).await
+    let shell = crate::session_env::session_shell(&ctx.session_id);
+    submit_with_budget(name, input, ctx, None, shell).await
 }
 
 async fn submit_with_budget(
@@ -937,6 +951,7 @@ async fn submit_with_budget(
     input: Value,
     ctx: &ToolContext,
     bash_terminal_v1: Option<u64>,
+    shell: crate::session_env::SessionShell,
 ) -> Result<transport::Request> {
     let call = |configured_dir: Option<PathBuf>| Frame::Call {
         bash_terminal_v1,
@@ -947,6 +962,7 @@ async fn submit_with_budget(
         message_id: ctx.message_id.clone(),
         tool_call_id: ctx.tool_call_id.clone(),
         working_dir: configured_dir.or_else(|| ctx.working_dir.clone()),
+        shell: Some(shell.clone()),
     };
     let (client, mut request) = if mobile_device::routed(&ctx.session_id) {
         anyhow::ensure!(ROUTED.contains(&name), "unsupported Cloud workspace tool");

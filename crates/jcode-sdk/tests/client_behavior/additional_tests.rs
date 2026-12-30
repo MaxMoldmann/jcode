@@ -20,7 +20,7 @@ fn the_handshake_reports_the_server_and_its_capabilities() {
 fn out_of_order_replies_reach_the_right_waiter() {
     let client = fake_harness(|frame, writer| match &frame.request {
         // Delay the first request's reply so the second overtakes it.
-        ApiRequest::AttachSession { session_id } => {
+        ApiRequest::AttachSession { session_id, .. } => {
             let id = session_id.clone();
             std::thread::sleep(Duration::from_millis(120));
             reply(

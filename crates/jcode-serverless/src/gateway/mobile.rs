@@ -143,9 +143,13 @@ pub(super) fn request(
             system_prompt,
             tool_allowlist,
             read_only,
+            shell,
         } => {
             ensure!(
-                system_prompt.is_none() && tool_allowlist.is_none() && !read_only,
+                system_prompt.is_none()
+                    && tool_allowlist.is_none()
+                    && !read_only
+                    && shell.is_none(),
                 "Unsupported Cloud session options"
             );
             check_dir(working_dir.as_deref())?;
@@ -160,7 +164,10 @@ pub(super) fn request(
                 sessions: store::list(ctx, active, *limit)?,
             });
         }
-        A::AttachSession { session_id }
+        A::AttachSession {
+            session_id,
+            shell: _,
+        }
         | A::GetHistory { session_id }
         | A::PeekSession { session_id, .. }
         | A::ForkSession { session_id }

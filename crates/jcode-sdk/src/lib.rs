@@ -232,9 +232,9 @@ pub use jcode_harness_api::transcript;
 pub use jcode_harness_api::{
     ApiEvent, ApiRequest, CacheWriteTtls, HistoryMessage, HistoryTool, ModelRouteInfo,
     PermissionDecision, RenderedImage, RenderedImageAnchor, RenderedImageSource, ResponseStats,
-    SessionInfo, SessionToolDefinition, SidePanelPage, SidePanelPageFormat, SidePanelPageSource,
-    SidePanelSnapshot, TextMatch, ToolConfiguration, TurnStopReason, UsagePricingStatus,
-    api_socket_path,
+    SessionInfo, SessionShell, SessionToolDefinition, SidePanelPage, SidePanelPageFormat,
+    SidePanelPageSource, SidePanelSnapshot, TextMatch, ToolConfiguration, TurnStopReason,
+    UsagePricingStatus, api_socket_path,
 };
 pub use jcode_harness_api::{
     ModelUsage, RuntimeCommand, RuntimeCommandOutput, compare_model_usage,

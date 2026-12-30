@@ -215,7 +215,7 @@ fn serve_connection(
                     &mut writer,
                 );
             }
-            ApiRequest::AttachSession { session_id } => {
+            ApiRequest::AttachSession { session_id, .. } => {
                 reply(
                     frame.id,
                     ApiEvent::Attached {
