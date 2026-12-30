@@ -241,7 +241,7 @@ fn selfdev_build_command_for_target_on_platform(
             // .cargo/config.toml points `rustc-wrapper` at a POSIX shell
             // script, which native Windows cannot execute (os error 193).
             // CI and scripts/install.ps1 clear it the same way.
-            env: vec![("CARGO_BUILD_RUSTC_WRAPPER".to_string(), String::new())],
+            env: windows_build_env(repo_dir),
         };
     }
 
@@ -251,6 +251,42 @@ fn selfdev_build_command_for_target_on_platform(
         display: command,
         env: Vec::new(),
     }
+}
+
+/// Environment for the direct `cargo` invocation used on native Windows.
+///
+/// Beyond clearing the POSIX rustc wrapper, this mirrors the git metadata that
+/// `scripts/dev_cargo.sh` exports so `jcode-build-meta` reruns after a commit
+/// and embeds the new hash (the publish guard rejects stale hashes).
+fn windows_build_env(repo_dir: &Path) -> Vec<(String, String)> {
+    let mut env = vec![("CARGO_BUILD_RUSTC_WRAPPER".to_string(), String::new())];
+
+    for (key, args) in [
+        ("JCODE_BUILD_GIT_HASH", ["rev-parse", "--short", "HEAD"]),
+        ("JCODE_BUILD_GIT_DATE", ["log", "-1", "--format=%ci"]),
+    ] {
+        if jcode_env::var(key).is_ok_and(|value| !value.is_empty()) {
+            continue;
+        }
+        if let Some(value) = git_stdout(repo_dir, &args) {
+            env.push((key.to_string(), value));
+        }
+    }
+
+    env
+}
+
+fn git_stdout(repo_dir: &Path, args: &[&str]) -> Option<String> {
+    let output = jcode_env::command("git")
+        .args(args)
+        .current_dir(repo_dir)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let value = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    (!value.is_empty()).then_some(value)
 }
 
 fn cargo_build_args(specs: &[(&str, &str)]) -> Vec<String> {
