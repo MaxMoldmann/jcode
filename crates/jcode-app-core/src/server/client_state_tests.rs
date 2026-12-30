@@ -1192,3 +1192,6 @@ fn history_reload_recovery_does_not_mark_delivered_until_continuation_is_accepte
 
 #[path = "client_state_tests/history_delta.rs"]
 mod history_delta;
+
+#[path = "client_state_tests/busy_history_progress.rs"]
+mod busy_history_progress;
