@@ -79,6 +79,21 @@ use super::SessionAgents;
 type ChannelSubscriptions = Arc<RwLock<HashMap<String, HashMap<String, HashSet<String>>>>>;
 const RELOAD_STARTING_GUARD_MAX_AGE: Duration = Duration::from_secs(30);
 const REQUEST_HANDLER_STALL_THRESHOLDS_MS: [u64; 3] = [2_000, 10_000, 60_000];
+/// How long one event may wait for a client to read before the connection is
+/// dropped. Until then its events queue in memory, and nothing else bounds them.
+const CLIENT_STALL_LIMIT: Duration = Duration::from_secs(120);
+
+/// Run a connection's request loop until its event writer gives the client up.
+/// Dropping the loop is what cancels a direct write it is blocked in.
+async fn unless_stalled(
+    stalled: &tokio::sync::Notify,
+    connection: impl std::future::Future<Output = Result<()>>,
+) -> Result<()> {
+    tokio::select! {
+        result = connection => result,
+        () = stalled.notified() => Err(anyhow::anyhow!("client stopped reading its events")),
+    }
+}
 
 #[path = "client_subscribe_context.rs"]
 mod subscribe_context;
@@ -462,6 +477,8 @@ pub(super) async fn handle_client(
         tokio::sync::mpsc::unbounded_channel::<ServerEvent>();
 
     // Spawn event forwarder for this client only
+    let client_stalled = Arc::new(tokio::sync::Notify::new());
+    let stall_signal = Arc::clone(&client_stalled);
     let writer_clone = Arc::clone(&writer);
     let client_connection_id_for_events = client_connection_id.clone();
     let client_connections_for_events = Arc::clone(&client_connections);
@@ -480,8 +497,20 @@ pub(super) async fn handle_client(
                 continue;
             };
             encode_event_into(&event, &mut event_buffer);
-            let mut w = writer_clone.lock().await;
-            if let Err(error) = w.write_all(&event_buffer).await {
+            // The lock is inside the limit: a reply written directly by the
+            // connection loop holds it for as long as the client does not read.
+            let write = async { writer_clone.lock().await.write_all(&event_buffer).await };
+            let Ok(written) = tokio::time::timeout(CLIENT_STALL_LIMIT, write).await else {
+                crate::logging::warn(&format!(
+                    "Disconnecting client connection {} which did not read an event for {}s with {} more queued",
+                    client_connection_id_for_events,
+                    CLIENT_STALL_LIMIT.as_secs(),
+                    client_event_rx.len()
+                ));
+                stall_signal.notify_one();
+                break;
+            };
+            if let Err(error) = written {
                 // Even a truncated debug dump can include attachment bytes.
                 crate::logging::warn(&format!(
                     "event_forwarder write failed for connection {} while sending {} bytes: {}",
@@ -564,7 +593,7 @@ pub(super) async fn handle_client(
         event_tx: &swarm_event_tx,
     };
 
-    let connection_result: Result<()> = async {
+    let connection_result: Result<()> = unless_stalled(&client_stalled, Box::pin(async {
     loop {
         let is_initial_request = pending_request.is_some();
         let mut request = if let Some(request) = pending_request.take() {
@@ -3291,7 +3320,7 @@ pub(super) async fn handle_client(
     }
 
     Ok(())
-    }.await;
+    })).await;
 
     drop(mobile_view);
     drop(_sdk_connection_guard);
