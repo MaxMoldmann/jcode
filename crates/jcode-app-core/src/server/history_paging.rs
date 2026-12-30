@@ -95,7 +95,13 @@ pub(in crate::server) async fn handle_get_compacted_history(
     timing.stage("writer_lock");
     let mut writer = writer.lock().await;
     timing.stage("write");
-    let result = writer.write_all(json.as_bytes()).await;
+    let result = super::history_serving::write_history_frame(
+        &mut writer,
+        json.as_bytes(),
+        session_id,
+        super::history_serving::HISTORY_WRITE_PROGRESS_LIMIT,
+    )
+    .await;
     timing.result(&result);
     result.map_err(Into::into)
 }
