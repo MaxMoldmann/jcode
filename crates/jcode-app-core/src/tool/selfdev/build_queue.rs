@@ -73,6 +73,7 @@ impl SelfDevTool {
     ) -> Result<TaskResult> {
         let mut cmd = jcode_env::tokio_command(&command.program);
         cmd.args(&command.args)
+            .envs(command.env.iter().map(|(key, value)| (key, value)))
             .current_dir(&repo_dir)
             .env(
                 "JCODE_DEV_CARGO_SCRIPT",
