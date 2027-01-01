@@ -229,10 +229,11 @@ await client.configureTools(session.session_id, {});
 - `execute` receives schema-validated input and returns a string or
   `{ output: string, error?: string }`. Thrown errors become tool errors sent back
   to the model. The SDK never serializes the callback function.
-- Callbacks have a 60-second deadline. Set `timeoutMs` on a custom tool to shorten
-  it. Cancellation and disconnect abort the supplied signal. Callbacks must
-  cooperate with that signal to stop external work, and synchronous blocking
-  callbacks cannot be forcibly interrupted by JavaScript timers.
+- Callbacks have a 10-minute (600000 ms) deadline. Set `timeoutMs` on a custom
+  tool to a value from 1 to 600000 ms to shorten it. Cancellation and disconnect
+  abort the supplied signal. Callbacks must cooperate with that signal to stop
+  external work, and synchronous blocking callbacks cannot be forcibly
+  interrupted by JavaScript timers.
 - Custom callbacks belong to the registering connection. Keep it open throughout
   the turn. Policies are in-memory, not saved in the transcript. Reconfigure
   before sending a message after reconnecting, reloading a session, restarting

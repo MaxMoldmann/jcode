@@ -18,7 +18,7 @@ export interface ToolResult {
 export interface SdkTool extends SessionToolDefinition {
   execute(input: Record<string, unknown>, context: ToolExecutionContext):
     string | ToolResult | Promise<string | ToolResult>;
-  /** Callback deadline in milliseconds. Default 60000, maximum 60000. */
+  /** Callback deadline in milliseconds. Default 600000, maximum 600000. */
   timeoutMs?: number;
 }
 
@@ -44,9 +44,9 @@ export function prepareTools(options: SessionToolsOptions): PreparedTools {
   const custom = (options.custom ?? []).map((tool) => {
     if (handlers.has(tool.name)) throw new HarnessError("invalid_option", `duplicate tool: ${tool.name}`);
     if (typeof tool.execute !== "function") throw new HarnessError("invalid_option", `${tool.name} needs an execute callback`);
-    const timeout = tool.timeoutMs ?? 60_000;
-    if (!Number.isInteger(timeout) || timeout < 1 || timeout > 60_000) {
-      throw new HarnessError("invalid_option", "tool timeoutMs must be 1..60000");
+    const timeout = tool.timeoutMs ?? 600_000;
+    if (!Number.isInteger(timeout) || timeout < 1 || timeout > 600_000) {
+      throw new HarnessError("invalid_option", "tool timeoutMs must be 1..600000");
     }
     // Snapshot definitions so mutations after registration cannot change callback validation.
     const definition: SessionToolDefinition = JSON.parse(JSON.stringify({

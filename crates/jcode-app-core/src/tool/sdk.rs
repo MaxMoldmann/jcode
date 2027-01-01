@@ -246,7 +246,7 @@ impl Drop for PendingGuard {
 }
 
 pub(crate) async fn execute(session: &str, name: &str, input: Value) -> Result<ToolOutput> {
-    execute_with_timeout(session, name, input, Duration::from_secs(120), false).await
+    execute_with_timeout(session, name, input, Duration::from_secs(600), false).await
 }
 
 pub(super) async fn execute_jarvis_speech(session: &str, input: Value) -> Result<ToolOutput> {
@@ -647,6 +647,41 @@ mod tests {
         assert!(rejected.to_string().contains("disconnected"));
         assert!(!rejected.is::<remote_exec::UnknownToolOutcome>());
         configure(session, "timeout-owner", SessionToolConfig::default(), tx).unwrap();
+        remove_session(session);
+    }
+    #[tokio::test(start_paused = true)]
+    async fn sdk_callback_default_deadline_is_ten_minutes() {
+        let session = "sdk-default-deadline-test";
+        let owner = "default-deadline-owner";
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        configure(
+            session,
+            owner,
+            SessionToolConfig {
+                custom: vec![custom_definition("callback")],
+                ..Default::default()
+            },
+            tx.clone(),
+        )
+        .unwrap();
+        let task = tokio::spawn(execute(session, "callback", Value::Null));
+        let ServerEvent::ToolCall { call_id, .. } = rx.recv().await.unwrap() else {
+            unreachable!()
+        };
+        tokio::time::advance(Duration::from_secs(599)).await;
+        tokio::task::yield_now().await;
+        assert!(
+            !task.is_finished(),
+            "callback deadline expired before 10 minutes"
+        );
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let error = task.await.unwrap().unwrap_err();
+        assert!(
+            error.to_string().contains("timed out after 600s"),
+            "{error}"
+        );
+        assert!(complete(owner, session, &call_id, "late".into(), None).is_err());
+        configure(session, owner, SessionToolConfig::default(), tx).unwrap();
         remove_session(session);
     }
 }

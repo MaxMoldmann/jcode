@@ -1,4 +1,4 @@
-import { test } from "node:test";
+import { test, mock } from "node:test";
 import assert from "node:assert/strict";
 import { setTimeout as delay } from "node:timers/promises";
 import { JcodeClient, type SdkTool } from "../dist/index.js";
@@ -8,6 +8,17 @@ const schema = { type: "object", properties: { value: { type: "string" } }, requ
 const definition = { name: "lookup", description: "Look up a value", parameters: schema };
 const call = (id = "c1", input: unknown = { value: "hello" }, session = "s1", name = "lookup") =>
   ({ v: 1, ev: "tool_call", session_id: session, call_id: id, name, input });
+
+function recordTimeoutDelays(t: any): number[] {
+  const delays: number[] = [];
+  const realSet = globalThis.setTimeout;
+  mock.method(globalThis, "setTimeout", (...args: Parameters<typeof setTimeout>) => {
+    delays.push(Number(args[1] ?? 0));
+    return realSet(...args);
+  });
+  t.after(() => mock.restoreAll());
+  return delays;
+}
 
 async function fixture(t: any, extra?: (req: any, send: (frame: any) => void) => boolean) {
   const requests: any[] = [];
@@ -107,6 +118,29 @@ test("callback timeout aborts signal and returns an error without waiting for ap
   assert.equal(signal?.aborted, true);
 });
 
+test("callbacks accept the ten-minute maximum timeoutMs", async (t) => {
+  const delays = recordTimeoutDelays(t);
+  const { client, server, result } = await fixture(t);
+  await client.configureTools("s1", { custom: [{ ...definition, timeoutMs: 600_000, execute: () => "ok" }] });
+  server.broadcast(call());
+  assert.equal((await result()).output, "ok");
+  assert.ok(delays.includes(600_000), `expected a 600000 ms timer, saw ${delays.join(", ")}`);
+});
+
+test("callbacks default to a ten-minute deadline", async (t) => {
+  const delays = recordTimeoutDelays(t);
+  let signal: AbortSignal | undefined;
+  const { client, server } = await fixture(t);
+  await client.configureTools("s1", { custom: [{ ...definition, execute: (_, ctx) => {
+    signal = ctx.signal;
+    return new Promise(() => {});
+  } }] });
+  server.broadcast(call());
+  for (let i = 0; i < 100 && !signal; i++) await delay(5);
+  assert.ok(signal);
+  assert.ok(delays.includes(600_000), `expected a 600000 ms timer, saw ${delays.join(", ")}`);
+});
+
 for (const stop of ["cancel", "close", "turn_done"] as const) {
   test(`${stop} aborts callbacks and suppresses late results`, async (t) => {
     let signal: AbortSignal | undefined;
@@ -148,7 +182,7 @@ test("failed reconfiguration keeps existing callback and schema", async (t) => {
 test("invalid tool schemas, duplicate names and deadlines are rejected before a request", async (t) => {
   const { client, requests } = await fixture(t);
   const tool: SdkTool = { ...definition, execute: () => "ok" };
-  for (const custom of [[tool, tool], [{ ...tool, timeoutMs: 0 }], [{ ...tool, parameters: { type: "array" } }],
+  for (const custom of [[tool, tool], [{ ...tool, timeoutMs: 0 }], [{ ...tool, timeoutMs: 600_001 }], [{ ...tool, parameters: { type: "array" } }],
     [{ ...tool, parameters: { type: "object", $async: true } }]]) {
     await assert.rejects(client.configureTools("s1", { custom }));
   }
