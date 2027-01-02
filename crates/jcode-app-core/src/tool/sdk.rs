@@ -245,12 +245,21 @@ impl Drop for PendingGuard {
     }
 }
 
+/// How long a client tool callback may run before the turn abandons it. This is
+/// the SDK's own `timeoutMs` ceiling (600000 ms) on purpose: the client must
+/// reach its own deadline first, or a slow-but-alive callback is cut here.
+const CALLBACK_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// How long the Jarvis speak tool may run. Playback is queued on the client's
+/// own voice stack, so a stalled one is abandoned far sooner than a callback.
+const JARVIS_SPEECH_TIMEOUT: Duration = Duration::from_secs(10);
+
 pub(crate) async fn execute(session: &str, name: &str, input: Value) -> Result<ToolOutput> {
-    execute_with_timeout(session, name, input, Duration::from_secs(120), false).await
+    execute_with_timeout(session, name, input, CALLBACK_TIMEOUT, false).await
 }
 
 pub(super) async fn execute_jarvis_speech(session: &str, input: Value) -> Result<ToolOutput> {
-    execute_with_timeout(session, "speak", input, Duration::from_secs(10), true).await
+    execute_with_timeout(session, "speak", input, JARVIS_SPEECH_TIMEOUT, true).await
 }
 
 async fn execute_with_timeout(
@@ -374,6 +383,8 @@ impl Tool for CallbackTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use jcode_serverless::gateway::JarvisMode;
+
     fn custom_definition(name: &str) -> SessionToolDefinition {
         SessionToolDefinition {
             name: name.into(),
@@ -647,6 +658,73 @@ mod tests {
         assert!(rejected.to_string().contains("disconnected"));
         assert!(!rejected.is::<remote_exec::UnknownToolOutcome>());
         configure(session, "timeout-owner", SessionToolConfig::default(), tx).unwrap();
+        remove_session(session);
+    }
+
+    /// The client's own deadline must arrive first: the turn waits out the whole
+    /// ten minutes the SDK's `timeoutMs` ceiling allows.
+    #[tokio::test(start_paused = true)]
+    async fn sdk_callback_deadline_is_ten_minutes() {
+        let session = "sdk-ten-minute-deadline-test";
+        let owner = "ten-minute-owner";
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        configure(
+            session,
+            owner,
+            SessionToolConfig {
+                custom: vec![custom_definition("callback")],
+                ..Default::default()
+            },
+            tx.clone(),
+        )
+        .unwrap();
+        let task = tokio::spawn(execute(session, "callback", Value::Null));
+        let ServerEvent::ToolCall { call_id, .. } = rx.recv().await.unwrap() else {
+            unreachable!()
+        };
+        tokio::time::advance(Duration::from_secs(599)).await;
+        tokio::task::yield_now().await;
+        assert!(
+            !task.is_finished(),
+            "callback deadline expired before ten minutes"
+        );
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let error = task.await.unwrap().unwrap_err();
+        assert!(
+            error.to_string().contains("timed out after 600s"),
+            "{error}"
+        );
+        assert!(complete(owner, session, &call_id, "late".into(), None).is_err());
+        configure(session, owner, SessionToolConfig::default(), tx).unwrap();
+        remove_session(session);
+    }
+
+    /// The Jarvis speak tool keeps its short deadline: playback is queued on the
+    /// client, so a stalled utterance must not hold a voice turn for ten minutes.
+    #[tokio::test(start_paused = true)]
+    async fn jarvis_speech_deadline_stays_ten_seconds() {
+        let session = "sdk-jarvis-speech-deadline-test";
+        let owner = "jarvis-speech-owner";
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut config = SessionToolConfig::default();
+        crate::jarvis_voice::add_speech(&mut config, JarvisMode::SpokenReplies);
+        configure(session, owner, config, tx.clone()).unwrap();
+        let task = tokio::spawn(execute_jarvis_speech(session, Value::Null));
+        let ServerEvent::ToolCall { call_id, name, .. } = rx.recv().await.unwrap() else {
+            unreachable!()
+        };
+        assert_eq!(name, "speak");
+        tokio::time::advance(Duration::from_secs(9)).await;
+        tokio::task::yield_now().await;
+        assert!(
+            !task.is_finished(),
+            "speak deadline expired before ten seconds"
+        );
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let error = task.await.unwrap().unwrap_err();
+        assert!(error.to_string().contains("timed out after 10s"), "{error}");
+        assert!(complete(owner, session, &call_id, "late".into(), None).is_err());
+        configure(session, owner, SessionToolConfig::default(), tx).unwrap();
         remove_session(session);
     }
 }
